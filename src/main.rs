@@ -610,7 +610,9 @@ async fn refresh() -> Result<()> {
 
 fn store_root() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    Ok(rhizome::find_store_root(&cwd, ".seeds").unwrap_or(cwd))
+    Ok(rhizome::StoreRef::discover(&cwd, "seeds", ".seeds")
+        .map(|store| store.root)
+        .unwrap_or(cwd))
 }
 fn ensure<'a>(v: &'a [Issue], id: &str) -> Result<&'a Issue> {
     v.iter()

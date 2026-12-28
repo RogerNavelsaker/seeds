@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, process::Command, time::SystemTime};
+use rhizome::lock::{FileLock, LockMode};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, SystemTime},
+};
 
 struct Sandbox(PathBuf);
 
@@ -95,6 +101,66 @@ fn doctor_reports_initialized_store_health() {
     assert_eq!(report["data"]["lockWritable"], true);
     assert_eq!(report["data"]["indexFresh"], true);
     assert_eq!(report["data"]["schemaVersion"], 1);
+}
+
+#[test]
+fn corrupt_index_database_is_rebuilt_on_mutation() {
+    let sandbox = Sandbox::new();
+    let init = sandbox.seeds(&["init"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(sandbox.0.join(".seeds/index.db"), b"corrupt database bytes").unwrap();
+
+    let created = sandbox.seeds(&["--json", "create", "--title", "recovered issue"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let listed = sandbox.seeds(&["--json", "list"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(response["data"][0]["title"], "recovered issue");
+}
+
+#[test]
+fn mutation_fails_when_another_process_holds_the_store_lock() {
+    let sandbox = Sandbox::new();
+    let init = sandbox.seeds(&["init"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let _lock = FileLock::acquire(
+        sandbox.0.join(".seeds/lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+
+    let output = sandbox.seeds(&["create", "--title", "blocked issue"]);
+    assert!(!output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("timed out"),
+        "unexpected response: {response}"
+    );
+    assert!(
+        fs::read(sandbox.0.join(".seeds/issues.jsonl"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
