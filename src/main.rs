@@ -7,7 +7,7 @@ use rhizome::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -25,13 +25,18 @@ struct Cli {
 enum Command {
     Init,
     Create {
+        #[arg(long)]
         title: String,
+        #[arg(long, default_value = "task", value_parser = ["task", "bug", "feature", "epic"])]
+        issue_type: String,
         #[arg(long, default_value_t=2, value_parser=clap::value_parser!(u8).range(0..=4))]
         priority: u8,
-        #[arg(long = "label")]
+        #[arg(long = "labels", alias = "label")]
         labels: Vec<String>,
         #[arg(long)]
-        parent: Option<String>,
+        description: Option<String>,
+        #[arg(long)]
+        assignee: Option<String>,
     },
     List {
         #[arg(long, value_enum)]
@@ -67,13 +72,27 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum DepCommand {
-    Add { id: String, blocked_by_id: String },
-    Rm { id: String, blocked_by_id: String },
+    Add {
+        id: String,
+        blocked_by_id: String,
+    },
+    #[command(alias = "remove")]
+    Rm {
+        id: String,
+        blocked_by_id: String,
+    },
 }
 #[derive(Subcommand)]
 enum LabelCommand {
-    Add { id: String, label: String },
-    Rm { id: String, label: String },
+    Add {
+        id: String,
+        label: String,
+    },
+    #[command(alias = "remove")]
+    Rm {
+        id: String,
+        label: String,
+    },
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -83,18 +102,41 @@ enum Status {
     Closed,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Issue {
     id: String,
     title: String,
     status: Status,
     priority: u8,
-    #[serde(default)]
+    #[serde(rename = "type", default = "default_type")]
+    issue_type: String,
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    close_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     labels: BTreeSet<String>,
-    #[serde(default)]
-    parent: Option<String>,
-    #[serde(default)]
+    #[serde(
+        rename = "blockedBy",
+        default,
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     dependencies: BTreeSet<String>,
-    created_at: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    blocks: BTreeSet<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+fn default_type() -> String {
+    "task".into()
 }
 #[derive(Serialize)]
 struct GraphSummary {
@@ -158,27 +200,31 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
         }
         Command::Create {
             title,
+            issue_type,
             priority,
             labels,
-            parent,
+            description,
+            assignee,
         } => {
             mutate(|issues| {
-                if let Some(p) = &parent {
-                    ensure(issues, p)?;
-                }
                 let id = next_id(issues);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs();
+                let now = chrono_like_now();
                 let issue = Issue {
                     id: id.clone(),
                     title,
                     status: Status::Open,
                     priority,
+                    issue_type,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    closed_at: None,
+                    assignee,
+                    description,
+                    close_reason: None,
                     labels: labels.into_iter().collect(),
-                    parent,
                     dependencies: BTreeSet::new(),
-                    created_at: now,
+                    blocks: BTreeSet::new(),
+                    extra: BTreeMap::new(),
                 };
                 issues.push(issue.clone());
                 Ok(serde_json::to_value(issue)?)
@@ -217,6 +263,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 if let Some(p) = priority {
                     i.priority = p
                 }
+                i.updated_at = chrono_like_now();
                 Ok(serde_json::to_value(i.clone())?)
             })
             .await
@@ -225,6 +272,8 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             mutate(|v| {
                 let i = ensure_mut(v, &id)?;
                 i.status = Status::Closed;
+                i.closed_at = Some(chrono_like_now());
+                i.updated_at = chrono_like_now();
                 Ok(serde_json::to_value(i.clone())?)
             })
             .await
@@ -241,13 +290,25 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                         ensure_mut(v, &id)?
                             .dependencies
                             .insert(blocked_by_id.clone());
+                        let now = chrono_like_now();
+                        let blocked = ensure_mut(v, &blocked_by_id)?;
+                        blocked.blocks.insert(id.clone());
+                        blocked.updated_at = now.clone();
+                        ensure_mut(v, &id)?.updated_at = now;
                         if has_cycle(v) {
                             ensure_mut(v, &id)?.dependencies.remove(&blocked_by_id);
+                            let blocked = ensure_mut(v, &blocked_by_id)?;
+                            blocked.blocks.remove(&id);
                             bail!("dependency cycle")
                         }
                     }
                     DepCommand::Rm { id, blocked_by_id } => {
                         ensure_mut(v, &id)?.dependencies.remove(&blocked_by_id);
+                        let now = chrono_like_now();
+                        let blocked = ensure_mut(v, &blocked_by_id)?;
+                        blocked.blocks.remove(&id);
+                        blocked.updated_at = now.clone();
+                        ensure_mut(v, &id)?.updated_at = now;
                     }
                 }
                 Ok(serde_json::json!({"issues":v}))
@@ -258,10 +319,14 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             mutate(|v| {
                 match command {
                     LabelCommand::Add { id, label } => {
-                        ensure_mut(v, &id)?.labels.insert(label);
+                        let issue = ensure_mut(v, &id)?;
+                        issue.labels.insert(label);
+                        issue.updated_at = chrono_like_now();
                     }
                     LabelCommand::Rm { id, label } => {
-                        ensure_mut(v, &id)?.labels.remove(&label);
+                        let issue = ensure_mut(v, &id)?;
+                        issue.labels.remove(&label);
+                        issue.updated_at = chrono_like_now();
                     }
                 }
                 Ok(serde_json::json!({"issues":v}))
@@ -307,6 +372,9 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
     }
 }
 const DATA: &str = ".seeds/issues.jsonl";
+fn chrono_like_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
 fn load() -> Result<Vec<Issue>> {
     if !Path::new(DATA).exists() {
         return Ok(vec![]);
@@ -331,10 +399,21 @@ async fn mutate(
 }
 async fn refresh() -> Result<()> {
     fs::create_dir_all(".seeds")?;
+    let rows = load()?
+        .iter()
+        .map(|issue| {
+            Ok(index::SourceRecord {
+                id: issue.id.clone(),
+                content: serde_json::to_string(issue)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source = ".seeds/index.db.source.jsonl";
+    jsonl::atomic_write_jsonl(source, &rows)?;
     let _db = index::rebuild(
         ".seeds/index.db",
         &[index::Source {
-            path: PathBuf::from(DATA),
+            path: PathBuf::from(source),
         }],
     )
     .await
@@ -437,16 +516,40 @@ fn print_data(v: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upstream_issue_jsonl_round_trips_schema_fields() {
+        let upstream_line = include_str!("../tests/fixtures/upstream-issue.jsonl").trim();
+        let upstream: Issue = serde_json::from_str(upstream_line).unwrap();
+        let round_trip = serde_json::to_value(upstream).unwrap();
+        assert_eq!(
+            round_trip,
+            serde_json::from_str::<serde_json::Value>(upstream_line).unwrap()
+        );
+
+        let line = r#"{"id":"seeds-0tk","title":"Build infra","status":"closed","type":"task","priority":1,"createdAt":"2026-02-23T07:23:51.70417-08:00","updatedAt":"2026-02-23T07:28:04.077946-08:00","assignee":"maintainer","description":"fixture","closeReason":"done","closedAt":"2026-02-23T07:28:04.077946-08:00","labels":["infra"],"blockedBy":["seeds-a"],"blocks":["seeds-b"],"extensions":{"owner":"warren"}}"#;
+        let issue: Issue = serde_json::from_str(line).unwrap();
+        let encoded = serde_json::to_value(issue).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(encoded, expected);
+    }
+
     fn issue(id: &str, deps: &[&str], status: Status) -> Issue {
         Issue {
             id: id.into(),
             title: id.into(),
             status,
             priority: 2,
+            issue_type: default_type(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            closed_at: None,
+            assignee: None,
+            description: None,
+            close_reason: None,
             labels: BTreeSet::new(),
-            parent: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
-            created_at: 0,
+            blocks: BTreeSet::new(),
+            extra: BTreeMap::new(),
         }
     }
     #[test]
