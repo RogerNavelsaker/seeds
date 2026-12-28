@@ -1,0 +1,6 @@
+{"id":"seed-closed","title":"Completed prerequisite","status":"closed","type":"task","priority":2,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","blocks":["seed-b"]}
+{"id":"seed-b","title":"Build core","status":"open","type":"task","priority":2,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","blockedBy":["seed-closed"],"blocks":["seed-c","seed-d"]}
+{"id":"seed-c","title":"Add integration","status":"open","type":"task","priority":3,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","blockedBy":["seed-b"],"blocks":["seed-d"]}
+{"id":"seed-d","title":"Ship feature","status":"open","type":"task","priority":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","blockedBy":["seed-b","seed-c"]}
+{"id":"seed-e","title":"Independent task","status":"open","type":"task","priority":4,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+{"id":"seed-f","title":"Another task","status":"open","type":"task","priority":2,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","blockedBy":["seed-closed"]}
