@@ -13,8 +13,8 @@ impl Sandbox {
         Self(path)
     }
 
-    fn sd(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_sd"))
+    fn seeds(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_seeds"))
             .args(args)
             .current_dir(&self.0)
             .output()
@@ -31,15 +31,15 @@ impl Drop for Sandbox {
 #[test]
 fn toon_format_is_accepted_by_cli() {
     let sandbox = Sandbox::new();
-    assert!(sandbox.sd(&["init"]).status.success());
+    assert!(sandbox.seeds(&["init"]).status.success());
     assert!(
         sandbox
-            .sd(&["--json", "create", "--title", "toon issue"])
+            .seeds(&["--json", "create", "--title", "toon issue"])
             .status
             .success()
     );
 
-    let output = sandbox.sd(&["--format", "toon", "list"]);
+    let output = sandbox.seeds(&["--format", "toon", "list"]);
     assert!(
         output.status.success(),
         "{}",
@@ -53,6 +53,51 @@ fn toon_format_is_accepted_by_cli() {
 }
 
 #[test]
+fn binary_name_and_supported_completions_are_exposed() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.seeds(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: seeds"));
+
+    for shell in ["bash", "zsh", "fish", "nushell", "powershell"] {
+        let output = sandbox.seeds(&["completions", shell]);
+        assert!(
+            output.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.stdout.is_empty(), "{shell} completion was empty");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("seeds"),
+            "{shell} completion does not mention seeds"
+        );
+    }
+}
+
+#[test]
+fn doctor_reports_initialized_store_health() {
+    let sandbox = Sandbox::new();
+    let init = sandbox.seeds(&["init"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let output = sandbox.seeds(&["--json", "doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["data"]["storeRootExists"], true);
+    assert_eq!(report["data"]["lockWritable"], true);
+    assert_eq!(report["data"]["indexFresh"], true);
+    assert_eq!(report["data"]["schemaVersion"], 1);
+}
+
+#[test]
 fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.0.join(".seeds")).unwrap();
@@ -62,13 +107,13 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
     )
     .unwrap();
 
-    let init = sandbox.sd(&["init"]);
+    let init = sandbox.seeds(&["init"]);
     assert!(
         init.status.success(),
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
-    let created = sandbox.sd(&[
+    let created = sandbox.seeds(&[
         "--json",
         "create",
         "--title",
@@ -77,11 +122,16 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         "rust",
     ]);
     assert!(created.status.success());
-    assert!(sandbox.sd(&["list", "--status", "open"]).status.success());
-    assert!(sandbox.sd(&["show", "seeds-0tk"]).status.success());
     assert!(
         sandbox
-            .sd(&[
+            .seeds(&["list", "--status", "open"])
+            .status
+            .success()
+    );
+    assert!(sandbox.seeds(&["show", "seeds-0tk"]).status.success());
+    assert!(
+        sandbox
+            .seeds(&[
                 "update",
                 "seeds-0tk",
                 "--status",
@@ -99,41 +149,46 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         .to_owned();
     assert!(
         sandbox
-            .sd(&["dep", "add", &id, "seeds-0tk"])
+            .seeds(&["dep", "add", &id, "seeds-0tk"])
             .status
             .success()
     );
     assert!(
         sandbox
-            .sd(&["dep", "rm", &id, "seeds-0tk"])
+            .seeds(&["dep", "rm", &id, "seeds-0tk"])
             .status
             .success()
     );
     assert!(
         sandbox
-            .sd(&["dep", "add", &id, "seeds-0tk"])
+            .seeds(&["dep", "add", &id, "seeds-0tk"])
             .status
             .success()
     );
     assert!(
         sandbox
-            .sd(&["label", "add", &id, "triage"])
+            .seeds(&["label", "add", &id, "triage"])
             .status
             .success()
     );
-    assert!(sandbox.sd(&["label", "rm", &id, "triage"]).status.success());
     assert!(
         sandbox
-            .sd(&["label", "add", &id, "triage"])
+            .seeds(&["label", "rm", &id, "triage"])
             .status
             .success()
     );
-    assert!(sandbox.sd(&["triage"]).status.success());
-    assert!(sandbox.sd(&["graph"]).status.success());
-    assert!(sandbox.sd(&["close", "seeds-0tk"]).status.success());
+    assert!(
+        sandbox
+            .seeds(&["label", "add", &id, "triage"])
+            .status
+            .success()
+    );
+    assert!(sandbox.seeds(&["triage"]).status.success());
+    assert!(sandbox.seeds(&["graph"]).status.success());
+    assert!(sandbox.seeds(&["close", "seeds-0tk"]).status.success());
     assert!(
         !sandbox
-            .sd(&["dep", "add", "seeds-0tk", &id])
+            .seeds(&["dep", "add", "seeds-0tk", &id])
             .status
             .success()
     );
@@ -148,7 +203,7 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         "Infrastructure files created: version-bump.ts (atomic semver bump with rollback), CHANGELOG.md (Keep a Changelog), README.md (comprehensive project docs)"
     );
     assert!(sandbox.0.join(".seeds/index.db").exists());
-    let indexed = sandbox.sd(&["--json", "show", "seeds-0tk"]);
+    let indexed = sandbox.seeds(&["--json", "show", "seeds-0tk"]);
     let indexed: serde_json::Value = serde_json::from_slice(&indexed.stdout).unwrap();
     assert_eq!(indexed["data"]["id"], "seeds-0tk");
 }
@@ -163,7 +218,7 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     )
     .unwrap();
 
-    let triage = sandbox.sd(&["--json", "triage"]);
+    let triage = sandbox.seeds(&["--json", "triage"]);
     assert!(
         triage.status.success(),
         "{}",
@@ -176,11 +231,11 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     assert_eq!(issues[0]["criticalPathLength"], 2);
     assert!(issues[0]["score"].as_f64().unwrap() > issues[1]["score"].as_f64().unwrap());
 
-    let limited = sandbox.sd(&["--json", "triage", "--limit", "2"]);
+    let limited = sandbox.seeds(&["--json", "triage", "--limit", "2"]);
     let limited: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
     assert_eq!(limited["data"].as_array().unwrap().len(), 2);
 
-    let graph = sandbox.sd(&["--json", "graph"]);
+    let graph = sandbox.seeds(&["--json", "graph"]);
     assert!(
         graph.status.success(),
         "{}",
@@ -190,12 +245,12 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     assert_eq!(graph["data"]["nodes"].as_array().unwrap().len(), 6);
     assert_eq!(graph["data"]["edges"].as_array().unwrap().len(), 4);
 
-    let open_graph = sandbox.sd(&["--json", "graph", "--open-only"]);
+    let open_graph = sandbox.seeds(&["--json", "graph", "--open-only"]);
     let open_graph: serde_json::Value = serde_json::from_slice(&open_graph.stdout).unwrap();
     assert_eq!(open_graph["data"]["nodes"].as_array().unwrap().len(), 5);
     assert_eq!(open_graph["data"]["edges"].as_array().unwrap().len(), 3);
 
-    let robot_triage = sandbox.sd(&["--robot", "triage"]);
+    let robot_triage = sandbox.seeds(&["--robot", "triage"]);
     assert!(robot_triage.status.success());
     assert_eq!(
         String::from_utf8_lossy(&robot_triage.stdout)
@@ -203,7 +258,7 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
             .count(),
         3
     );
-    let robot_graph = sandbox.sd(&["--robot", "graph"]);
+    let robot_graph = sandbox.seeds(&["--robot", "graph"]);
     let robot_graph: serde_json::Value = serde_json::from_slice(&robot_graph.stdout).unwrap();
     assert_eq!(robot_graph["nodes"].as_array().unwrap().len(), 6);
     assert_eq!(robot_graph["edges"].as_array().unwrap().len(), 4);
