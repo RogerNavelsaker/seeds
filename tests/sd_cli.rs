@@ -125,3 +125,59 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
     );
     assert!(sandbox.0.join(".seeds/index.db").exists());
 }
+
+#[test]
+fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.0.join(".seeds")).unwrap();
+    fs::write(
+        sandbox.0.join(".seeds/issues.jsonl"),
+        include_str!("fixtures/terrarium-graph.jsonl"),
+    )
+    .unwrap();
+
+    let triage = sandbox.sd(&["--json", "triage"]);
+    assert!(
+        triage.status.success(),
+        "{}",
+        String::from_utf8_lossy(&triage.stderr)
+    );
+    let triage: serde_json::Value = serde_json::from_slice(&triage.stdout).unwrap();
+    let issues = triage["data"].as_array().unwrap();
+    assert_eq!(issues.len(), 3);
+    assert_eq!(issues[0]["id"], "seed-b");
+    assert_eq!(issues[0]["criticalPathLength"], 2);
+    assert!(issues[0]["score"].as_f64().unwrap() > issues[1]["score"].as_f64().unwrap());
+
+    let limited = sandbox.sd(&["--json", "triage", "--limit", "2"]);
+    let limited: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(limited["data"].as_array().unwrap().len(), 2);
+
+    let graph = sandbox.sd(&["--json", "graph"]);
+    assert!(
+        graph.status.success(),
+        "{}",
+        String::from_utf8_lossy(&graph.stderr)
+    );
+    let graph: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
+    assert_eq!(graph["data"]["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(graph["data"]["edges"].as_array().unwrap().len(), 4);
+
+    let open_graph = sandbox.sd(&["--json", "graph", "--open-only"]);
+    let open_graph: serde_json::Value = serde_json::from_slice(&open_graph.stdout).unwrap();
+    assert_eq!(open_graph["data"]["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(open_graph["data"]["edges"].as_array().unwrap().len(), 3);
+
+    let robot_triage = sandbox.sd(&["--robot", "triage"]);
+    assert!(robot_triage.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&robot_triage.stdout)
+            .lines()
+            .count(),
+        3
+    );
+    let robot_graph = sandbox.sd(&["--robot", "graph"]);
+    let robot_graph: serde_json::Value = serde_json::from_slice(&robot_graph.stdout).unwrap();
+    assert_eq!(robot_graph["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(robot_graph["edges"].as_array().unwrap().len(), 4);
+}
