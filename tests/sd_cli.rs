@@ -29,6 +29,24 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn toon_format_is_accepted_by_cli() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.sd(&["init"]).status.success());
+    assert!(sandbox
+        .sd(&["--json", "create", "--title", "toon issue"])
+        .status
+        .success());
+
+    let output = sandbox.sd(&["--format", "toon", "list"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("toon issue"));
+}
+
+#[test]
 fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.0.join(".seeds")).unwrap();
