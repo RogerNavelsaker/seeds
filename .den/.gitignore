@@ -1,0 +1,5 @@
+.cache
+.gc-root
+build.log
+build.lock
+env
