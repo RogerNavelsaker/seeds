@@ -72,8 +72,20 @@ enum Command {
         #[command(subcommand)]
         command: LabelCommand,
     },
-    Triage,
-    Graph,
+    Triage {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    Graph {
+        #[arg(long)]
+        dot: bool,
+        #[arg(long)]
+        open_only: bool,
+        #[arg(long)]
+        critical_path: bool,
+        #[arg(long)]
+        bottlenecks: bool,
+    },
 }
 #[derive(Subcommand)]
 enum DepCommand {
@@ -144,18 +156,16 @@ fn default_type() -> String {
     "task".into()
 }
 #[derive(Serialize)]
-struct GraphSummary {
-    issues: usize,
-    open: usize,
-    closed: usize,
-    edges: usize,
-    critical_path: usize,
-    ready: Vec<String>,
-}
-#[derive(Serialize)]
 struct TriageItem {
-    issue: Issue,
-    downstream_dependents: usize,
+    id: String,
+    title: String,
+    status: Status,
+    priority: u8,
+    pagerank: f64,
+    betweenness: f64,
+    #[serde(rename = "criticalPathLength")]
+    critical_path_length: usize,
+    score: f64,
 }
 
 #[tokio::main]
@@ -169,7 +179,7 @@ async fn main() -> Result<()> {
     };
     let cli = Cli::parse();
     let _parsed_output_options = (&cli.json, &cli.robot, &cli.format);
-    match run(cli.command).await {
+    match run(cli.command, matches!(output_mode, OutputMode::Json)).await {
         Ok(data) => {
             match output_mode {
                 OutputMode::Json => println!("{}", Envelope::success(data).to_json()?),
@@ -198,7 +208,7 @@ async fn main() -> Result<()> {
         }
     }
 }
-async fn run(cmd: Command) -> Result<serde_json::Value> {
+async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
     match cmd {
         Command::Init => {
             fs::create_dir_all(".seeds")?;
@@ -353,41 +363,127 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             })
             .await
         }
-        Command::Triage => {
+        Command::Triage { limit } => {
             let v = load()?;
-            let mut out: Vec<_> = v
+            let open: Vec<_> = v
                 .iter()
-                .filter(|i| i.status != Status::Closed && is_ready(i, &v))
-                .map(|i| TriageItem {
-                    issue: i.clone(),
-                    downstream_dependents: dependents(i, &v),
+                .filter(|i| i.status != Status::Closed)
+                .cloned()
+                .collect();
+            let metrics = graph_metrics(&open);
+            let closed: HashSet<_> = v
+                .iter()
+                .filter(|i| i.status == Status::Closed)
+                .map(|i| i.id.as_str())
+                .collect();
+            let mut out: Vec<_> = open
+                .iter()
+                .filter(|i| i.dependencies.iter().all(|d| closed.contains(d.as_str())))
+                .map(|i| {
+                    let (pagerank, betweenness, critical_path_length, score) =
+                        metrics.get(&i.id).copied().unwrap_or_default();
+                    TriageItem {
+                        id: i.id.clone(),
+                        title: i.title.clone(),
+                        status: i.status,
+                        priority: i.priority,
+                        pagerank,
+                        betweenness,
+                        critical_path_length,
+                        score,
+                    }
                 })
                 .collect();
-            out.sort_by_key(|x| {
-                (
-                    x.issue.priority,
-                    std::cmp::Reverse(x.downstream_dependents),
-                    x.issue.id.clone(),
-                )
+            out.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then(a.priority.cmp(&b.priority))
+                    .then(a.id.cmp(&b.id))
             });
+            if let Some(limit) = limit.filter(|n| *n > 0) {
+                out.truncate(limit);
+            }
             Ok(serde_json::to_value(out)?)
         }
-        Command::Graph => {
+        Command::Graph {
+            dot,
+            open_only,
+            critical_path: show_critical_path,
+            bottlenecks,
+        } => {
             let v = load()?;
-            let ready: Vec<_> = v
-                .iter()
-                .filter(|i| i.status != Status::Closed && is_ready(i, &v))
-                .map(|i| i.id.clone())
+            let v: Vec<_> = v
+                .into_iter()
+                .filter(|i| !open_only || i.status != Status::Closed)
                 .collect();
-            let edges = v.iter().map(|i| i.dependencies.len()).sum();
-            Ok(serde_json::to_value(GraphSummary {
-                issues: v.len(),
-                open: v.iter().filter(|i| i.status != Status::Closed).count(),
-                closed: v.iter().filter(|i| i.status == Status::Closed).count(),
-                edges,
-                critical_path: critical_path(&v),
-                ready,
-            })?)
+            if dot && !json_mode {
+                let mut out = String::from(
+                    "digraph G {\n  node [shape=box, style=rounded, fontname=\"sans-serif\"];\n  edge [fontname=\"sans-serif\"];\n  rankdir=LR;\n",
+                );
+                let ids: HashSet<_> = v.iter().map(|i| i.id.as_str()).collect();
+                for i in &v {
+                    let color = if i.status == Status::Closed {
+                        "gray"
+                    } else {
+                        "black"
+                    };
+                    out.push_str(&format!(
+                        "  \"{}\" [label=\"{}\\n{}\", color=\"{}\", fontcolor=\"{}\"];\n",
+                        i.id,
+                        i.id,
+                        i.title.replace('"', "\\\""),
+                        color,
+                        color
+                    ));
+                }
+                for i in &v {
+                    for target in &i.blocks {
+                        if ids.contains(target.as_str()) {
+                            out.push_str(&format!("  \"{}\" -> \"{}\";\n", i.id, target));
+                        }
+                    }
+                }
+                out.push_str("}\n");
+                return Ok(serde_json::json!({"dot":out}));
+            }
+            if show_critical_path || bottlenecks {
+                let metrics = graph_metrics(&v);
+                let mut ranked: Vec<_> = v.iter().map(|i| { let (_, b, cp, score) = metrics.get(&i.id).copied().unwrap_or_default(); serde_json::json!({"id":i.id,"title":i.title,"status":i.status,"betweenness":b,"criticalPathLength":cp,"score":score}) }).collect();
+                if bottlenecks {
+                    ranked.sort_by(|a, b| {
+                        b["betweenness"]
+                            .as_f64()
+                            .unwrap_or(0.0)
+                            .total_cmp(&a["betweenness"].as_f64().unwrap_or(0.0))
+                    });
+                    ranked.retain(|i| i["betweenness"].as_f64().unwrap_or(0.0) > 0.0);
+                    ranked.truncate(10);
+                } else {
+                    ranked.sort_by(|a, b| {
+                        b["criticalPathLength"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .cmp(&a["criticalPathLength"].as_u64().unwrap_or(0))
+                    });
+                    ranked.truncate(1);
+                }
+                return Ok(serde_json::json!({"issues":ranked}));
+            }
+            let nodes: Vec<_> = v
+                .iter()
+                .map(|i| serde_json::json!({"id":i.id,"title":i.title,"status":i.status}))
+                .collect();
+            let ids: HashSet<_> = v.iter().map(|i| i.id.as_str()).collect();
+            let edges: Vec<_> = v
+                .iter()
+                .flat_map(|i| {
+                    i.blocks
+                        .iter()
+                        .filter(|b| ids.contains(b.as_str()))
+                        .map(move |b| serde_json::json!({"source":i.id,"target":b}))
+                })
+                .collect();
+            Ok(serde_json::json!({"nodes":nodes,"edges":edges}))
         }
     }
 }
@@ -493,38 +589,130 @@ fn has_cycle(v: &[Issue]) -> bool {
     let (mut g, mut b) = (HashSet::new(), HashSet::new());
     v.iter().any(|i| visit(&i.id, v, &mut g, &mut b))
 }
-fn dependents(i: &Issue, v: &[Issue]) -> usize {
-    let mut seen = HashSet::new();
-    let mut stack = vec![i.id.clone()];
-    while let Some(id) = stack.pop() {
-        for x in v.iter().filter(|x| x.dependencies.contains(&id)) {
-            if seen.insert(x.id.clone()) {
-                stack.push(x.id.clone())
+fn graph_metrics(issues: &[Issue]) -> HashMap<String, (f64, f64, usize, f64)> {
+    let n = issues.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    let by_id: HashMap<_, _> = issues
+        .iter()
+        .enumerate()
+        .map(|(i, issue)| (issue.id.as_str(), i))
+        .collect();
+    let mut blocks = vec![Vec::new(); n];
+    let mut blocked_by = vec![Vec::new(); n];
+    for (i, issue) in issues.iter().enumerate() {
+        for id in &issue.blocks {
+            if let Some(&j) = by_id.get(id.as_str()) {
+                blocks[i].push(j);
+                blocked_by[j].push(i);
             }
         }
     }
-    seen.len()
-}
-fn critical_path(v: &[Issue]) -> usize {
-    fn depth(i: &Issue, v: &[Issue], memo: &mut HashMap<String, usize>) -> usize {
-        if let Some(n) = memo.get(&i.id) {
-            return *n;
+    let mut rank = vec![1.0 / n as f64; n];
+    for _ in 0..50 {
+        let mut next = vec![0.15 / n as f64; n];
+        for i in 0..n {
+            for &dep in &blocks[i] {
+                if !blocked_by[dep].is_empty() {
+                    next[i] += 0.85 * rank[dep] / blocked_by[dep].len() as f64;
+                }
+            }
         }
-        let d = 1 + i
-            .dependencies
+        rank = next;
+    }
+    let mut between = vec![0.0; n];
+    for source in 0..n {
+        let mut stack = Vec::new();
+        let mut predecessors = vec![Vec::new(); n];
+        let mut sigma = vec![0.0f64; n];
+        let mut dist = vec![-1isize; n];
+        sigma[source] = 1.0;
+        dist[source] = 0;
+        let mut queue = std::collections::VecDeque::from([source]);
+        while let Some(v) = queue.pop_front() {
+            stack.push(v);
+            for &w in &blocks[v] {
+                if dist[w] == -1 {
+                    queue.push_back(w);
+                    dist[w] = dist[v] + 1;
+                }
+                if dist[w] == dist[v] + 1 {
+                    sigma[w] += sigma[v];
+                    predecessors[w].push(v);
+                }
+            }
+        }
+        let mut delta = vec![0.0; n];
+        while let Some(w) = stack.pop() {
+            for &v in &predecessors[w] {
+                delta[v] += (sigma[v] / sigma[w].max(1.0)) * (1.0 + delta[w]);
+            }
+            if w != source {
+                between[w] += delta[w];
+            }
+        }
+    }
+    let norm = if n > 2 {
+        ((n - 1) * (n - 2)) as f64
+    } else {
+        1.0
+    };
+    for b in &mut between {
+        *b /= norm;
+    }
+    fn cp(
+        i: usize,
+        blocks: &[Vec<usize>],
+        memo: &mut [Option<usize>],
+        visiting: &mut [bool],
+    ) -> usize {
+        if let Some(v) = memo[i] {
+            return v;
+        }
+        if visiting[i] {
+            return 0;
+        }
+        visiting[i] = true;
+        let child = blocks[i]
             .iter()
-            .filter_map(|id| v.iter().find(|x| &x.id == id))
-            .map(|x| depth(x, v, memo))
+            .map(|&j| cp(j, blocks, memo, visiting))
             .max()
             .unwrap_or(0);
-        memo.insert(i.id.clone(), d);
-        d
+        visiting[i] = false;
+        let result = if blocks[i].is_empty() { 0 } else { child + 1 };
+        memo[i] = Some(result);
+        result
     }
-    let mut m = HashMap::new();
-    v.iter().map(|i| depth(i, v, &mut m)).max().unwrap_or(0)
+    let mut paths = vec![None; n];
+    let mut visiting = vec![false; n];
+    let cp: Vec<_> = (0..n)
+        .map(|i| cp(i, &blocks, &mut paths, &mut visiting))
+        .collect();
+    let max_cp = cp.iter().copied().max().unwrap_or(0).max(1) as f64;
+    let max_pr = rank.iter().copied().fold(0.0f64, f64::max);
+    let min_pr = rank.iter().copied().fold(f64::INFINITY, f64::min);
+    let (base_pr, range_pr) = if max_pr > min_pr {
+        (min_pr, max_pr - min_pr)
+    } else {
+        (0.0, max_pr.max(1.0))
+    };
+    let max_b = between.iter().copied().fold(0.0f64, f64::max).max(1.0);
+    issues
+        .iter()
+        .enumerate()
+        .map(|(i, issue)| {
+            let score = 0.5 * (rank[i] - base_pr) / range_pr
+                + 0.3 * between[i] / max_b
+                + 0.2 * cp[i] as f64 / max_cp;
+            (issue.id.clone(), (rank[i], between[i], cp[i], score))
+        })
+        .collect()
 }
 fn print_data(v: &serde_json::Value) {
-    if let Some(a) = v.as_array() {
+    if let Some(dot) = v.get("dot").and_then(serde_json::Value::as_str) {
+        print!("{dot}");
+    } else if let Some(a) = v.as_array() {
         for i in a {
             println!("{}", serde_json::to_string(i).unwrap_or_default())
         }
@@ -534,7 +722,9 @@ fn print_data(v: &serde_json::Value) {
 }
 
 fn print_data_human(value: &serde_json::Value) {
-    if let Some(items) = value.as_array() {
+    if let Some(dot) = value.get("dot").and_then(serde_json::Value::as_str) {
+        print!("{dot}");
+    } else if let Some(items) = value.as_array() {
         let rows: Vec<Vec<String>> = items
             .iter()
             .map(|item| {
@@ -626,13 +816,16 @@ mod tests {
         assert!(has_cycle(&v));
     }
     #[test]
-    fn downstream_impact_is_transitive() {
-        let v = vec![
+    fn terrarium_metrics_rank_long_dependency_paths() {
+        let mut v = vec![
             issue("sd-1", &[], Status::Open),
             issue("sd-2", &["sd-1"], Status::Open),
             issue("sd-3", &["sd-2"], Status::Open),
         ];
-        assert_eq!(dependents(&v[0], &v), 2);
-        assert_eq!(critical_path(&v), 3);
+        v[0].blocks.insert("sd-2".into());
+        v[1].blocks.insert("sd-3".into());
+        let metrics = graph_metrics(&v);
+        assert_eq!(metrics["sd-1"].2, 2);
+        assert!(metrics["sd-1"].3 > metrics["sd-3"].3);
     }
 }
