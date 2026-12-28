@@ -1,4 +1,5 @@
 /target/
+.seeds/index.db*
 *.db
 *.db-wal
 *.db-shm
