@@ -178,13 +178,13 @@ async fn main() -> Result<()> {
         }
     };
     let cli = Cli::parse();
-    let _parsed_output_options = (&cli.json, &cli.robot, &cli.format);
     match run(cli.command, matches!(output_mode, OutputMode::Json)).await {
         Ok(data) => {
             match output_mode {
                 OutputMode::Json => println!("{}", Envelope::success(data).to_json()?),
                 OutputMode::Robot => print_data(&data),
-                OutputMode::Human | OutputMode::Toon => print_data_human(&data),
+                OutputMode::Toon => println!("{}", Envelope::success(data).to_toon()?),
+                OutputMode::Human => print_data_human(&data),
             }
             Ok(())
         }
@@ -209,6 +209,9 @@ async fn main() -> Result<()> {
     }
 }
 async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
+    let root = store_root()?;
+    let _cwd = std::env::current_dir()?;
+    std::env::set_current_dir(root)?;
     match cmd {
         Command::Init => {
             fs::create_dir_all(".seeds")?;
@@ -266,7 +269,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             label,
             ready,
         } => {
-            let issues = load()?;
+            let issues = load_indexed().await?;
             let out: Vec<_> = issues
                 .iter()
                 .filter(|i| status.is_none_or(|s| i.status == s))
@@ -277,7 +280,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             Ok(serde_json::to_value(out)?)
         }
         Command::Show { id } => {
-            let issues = load()?;
+            let issues = load_indexed().await?;
             Ok(serde_json::to_value(ensure(&issues, &id)?)?)
         }
         Command::Update {
@@ -364,7 +367,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             .await
         }
         Command::Triage { limit } => {
-            let v = load()?;
+            let v = load_indexed().await?;
             let open: Vec<_> = v
                 .iter()
                 .filter(|i| i.status != Status::Closed)
@@ -411,7 +414,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             critical_path: show_critical_path,
             bottlenecks,
         } => {
-            let v = load()?;
+            let v = load_indexed().await?;
             let v: Vec<_> = v
                 .into_iter()
                 .filter(|i| !open_only || i.status != Status::Closed)
@@ -502,6 +505,22 @@ fn load() -> Result<Vec<Issue>> {
     }
     Ok(v)
 }
+async fn load_indexed() -> Result<Vec<Issue>> {
+    let path = Path::new(".seeds/index.db");
+    if !path.exists() {
+        return load();
+    }
+    let db = turso::Builder::new_local(path.to_string_lossy().as_ref())
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let mut records = conn.query("SELECT content FROM records", ()).await?;
+    let mut issues = Vec::new();
+    while let Some(row) = records.next().await? {
+        issues.push(serde_json::from_str(&row.get::<String>(0)?)?);
+    }
+    Ok(issues)
+}
 async fn mutate(
     f: impl FnOnce(&mut Vec<Issue>) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
@@ -525,16 +544,26 @@ async fn refresh() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let source = ".seeds/index.db.source.jsonl";
-    jsonl::atomic_write_jsonl(source, &rows)?;
-    let _db = index::rebuild(
+    let source_bytes = serde_json::to_vec(&rows)?;
+    if fs::read(source).ok().as_deref() != Some(source_bytes.as_slice()) {
+        jsonl::atomic_write_jsonl(source, &rows)?;
+    }
+    let (db, _) = index::rebuild_if_changed_with_schema_version(
         ".seeds/index.db",
         &[index::Source {
             path: PathBuf::from(source),
         }],
+        1,
     )
     .await
     .context("rebuilding Turso index")?;
+    drop(db);
     Ok(())
+}
+
+fn store_root() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    Ok(rhizome::find_store_root(&cwd, ".seeds").unwrap_or(cwd))
 }
 fn ensure<'a>(v: &'a [Issue], id: &str) -> Result<&'a Issue> {
     v.iter()

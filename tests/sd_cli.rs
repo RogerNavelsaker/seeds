@@ -32,10 +32,12 @@ impl Drop for Sandbox {
 fn toon_format_is_accepted_by_cli() {
     let sandbox = Sandbox::new();
     assert!(sandbox.sd(&["init"]).status.success());
-    assert!(sandbox
-        .sd(&["--json", "create", "--title", "toon issue"])
-        .status
-        .success());
+    assert!(
+        sandbox
+            .sd(&["--json", "create", "--title", "toon issue"])
+            .status
+            .success()
+    );
 
     let output = sandbox.sd(&["--format", "toon", "list"]);
     assert!(
@@ -44,6 +46,10 @@ fn toon_format_is_accepted_by_cli() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("toon issue"));
+    let toon = String::from_utf8_lossy(&output.stdout);
+    assert!(toon.contains("ok: true"));
+    assert!(toon.contains("data:"));
+    assert!(!toon.contains("┌"));
 }
 
 #[test]
@@ -142,6 +148,9 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         "Infrastructure files created: version-bump.ts (atomic semver bump with rollback), CHANGELOG.md (Keep a Changelog), README.md (comprehensive project docs)"
     );
     assert!(sandbox.0.join(".seeds/index.db").exists());
+    let indexed = sandbox.sd(&["--json", "show", "seeds-0tk"]);
+    let indexed: serde_json::Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    assert_eq!(indexed["data"]["id"], "seeds-0tk");
 }
 
 #[test]
