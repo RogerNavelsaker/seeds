@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::Envelope,
+    output::{Envelope, ExitCode, OutputMode},
+    ui::{self, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +19,10 @@ use std::{
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
+    #[arg(long, global = true)]
+    robot: bool,
+    #[arg(long, global = true, value_name = "MODE")]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -155,26 +160,41 @@ struct TriageItem {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let output_mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("error: {message}");
+            std::process::exit(ExitCode::Usage as i32)
+        }
+    };
     let cli = Cli::parse();
+    let _parsed_output_options = (&cli.json, &cli.robot, &cli.format);
     match run(cli.command).await {
         Ok(data) => {
-            if cli.json {
-                println!("{}", Envelope::success(data).to_json()?);
-            } else {
-                print_data(&data);
+            match output_mode {
+                OutputMode::Json => println!("{}", Envelope::success(data).to_json()?),
+                OutputMode::Robot => print_data(&data),
+                OutputMode::Human | OutputMode::Toon => print_data_human(&data),
             }
             Ok(())
         }
         Err(e) => {
-            if cli.json {
+            if matches!(output_mode, OutputMode::Json) {
                 println!(
                     "{}",
                     Envelope::<serde_json::Value>::failure("error", format!("{e:#}")).to_json()?
                 );
             } else {
-                eprintln!("error: {e:#}");
+                eprintln!(
+                    "{}",
+                    ui::diagnostic(
+                        ui::DiagnosticLevel::Error,
+                        &format!("{e:#}"),
+                        Style::for_stdout()
+                    )
+                );
             }
-            std::process::exit(1)
+            std::process::exit(ExitCode::General as i32)
         }
     }
 }
@@ -511,6 +531,42 @@ fn print_data(v: &serde_json::Value) {
     } else {
         println!("{}", serde_json::to_string_pretty(v).unwrap_or_default())
     }
+}
+
+fn print_data_human(value: &serde_json::Value) {
+    if let Some(items) = value.as_array() {
+        let rows: Vec<Vec<String>> = items
+            .iter()
+            .map(|item| {
+                ["id", "title", "status", "priority", "type"]
+                    .iter()
+                    .map(|key| item.get(key).map_or_else(String::new, value_to_string))
+                    .collect()
+            })
+            .collect();
+        println!(
+            "{}",
+            ui::table(&["ID", "Title", "Status", "Priority", "Type"], &rows)
+        );
+    } else if let Some(object) = value.as_object() {
+        let fields: Vec<(String, String)> = object
+            .iter()
+            .map(|(key, value)| (key.clone(), value_to_string(value)))
+            .collect();
+        let fields: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        println!("{}", ui::sections(&[("", &fields)]));
+    } else {
+        println!("{}", value);
+    }
+}
+
+fn value_to_string(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
 }
 
 #[cfg(test)]
