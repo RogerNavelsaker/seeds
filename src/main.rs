@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
+    completions::{self, CompletionShell},
     index, jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputMode},
@@ -15,7 +16,10 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "sd", about = "Git-native issue tracker with dependency triage")]
+#[command(
+    name = "seeds",
+    about = "Git-native issue tracker with dependency triage"
+)]
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
@@ -86,6 +90,20 @@ enum Command {
         #[arg(long)]
         bottlenecks: bool,
     },
+    Doctor,
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    Nushell,
+    #[value(name = "powershell")]
+    Pwsh,
 }
 #[derive(Subcommand)]
 enum DepCommand {
@@ -178,6 +196,20 @@ async fn main() -> Result<()> {
         }
     };
     let cli = Cli::parse();
+    if let Command::Completions { shell } = &cli.command {
+        let shell = match *shell {
+            Shell::Bash => CompletionShell::Bash,
+            Shell::Zsh => CompletionShell::Zsh,
+            Shell::Fish => CompletionShell::Fish,
+            Shell::Nushell => CompletionShell::Nushell,
+            Shell::Pwsh => CompletionShell::PowerShell,
+        };
+        let mut command = Cli::command();
+        let mut output = Vec::new();
+        completions::generate_completions(&mut command, shell, &mut output);
+        std::io::Write::write_all(&mut std::io::stdout().lock(), &output)?;
+        return Ok(());
+    }
     match run(cli.command, matches!(output_mode, OutputMode::Json)).await {
         Ok(data) => {
             match output_mode {
@@ -488,6 +520,21 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
                 .collect();
             Ok(serde_json::json!({"nodes":nodes,"edges":edges}))
         }
+        Command::Doctor => {
+            let source = index::Source {
+                path: PathBuf::from(".seeds/index.db.source.jsonl"),
+            };
+            let report =
+                rhizome::doctor::doctor(".seeds", ".seeds/lock", ".seeds/index.db", &[source], 1)
+                    .await?;
+            Ok(serde_json::json!({
+                "storeRootExists": report.store_root_exists,
+                "lockWritable": report.lock_writable,
+                "indexFresh": report.index_fresh,
+                "schemaVersion": report.schema_version,
+            }))
+        }
+        Command::Completions { .. } => unreachable!("handled before run"),
     }
 }
 const DATA: &str = ".seeds/issues.jsonl";
