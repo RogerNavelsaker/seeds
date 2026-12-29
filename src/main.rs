@@ -250,7 +250,6 @@ struct TriageItem {
 
 fn cli_command() -> clap::Command {
     Cli::command()
-        .mut_arg("json", |arg| arg.global(true))
         .mut_arg("robot", |arg| arg.global(true))
         .mut_arg("format", |arg| arg.global(true))
         .mut_arg("quiet", |arg| arg.global(true))
@@ -293,14 +292,14 @@ async fn main() -> Result<()> {
                 }
             } else if !quiet {
                 match output_mode {
-                    OutputMode::Human => print_data_human(view, &data),
+                    OutputMode::Table => print_data_human(view, &data),
                     mode => println!("{}", Envelope::success(data).serialize(mode)?),
                 }
             }
             Ok(())
         }
         Err(e) => {
-            if output_mode != OutputMode::Human {
+            if output_mode != OutputMode::Table {
                 println!(
                     "{}",
                     Envelope::<serde_json::Value>::failure("error", format!("{e:#}"))
