@@ -5,7 +5,7 @@ use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputArgs, OutputMode},
-    ui::{self, Style},
+    ui::{self, Icon, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,6 +87,10 @@ enum Command {
         remove_label: Vec<String>,
         #[arg(long)]
         claim: bool,
+        #[arg(long = "as", requires = "claim")]
+        agent: Option<String>,
+        #[arg(long, requires = "claim")]
+        force: bool,
     },
     Close {
         #[arg(required = true)]
@@ -312,7 +316,12 @@ async fn main() -> Result<()> {
                     )
                 );
             }
-            std::process::exit(ExitCode::General as i32)
+            let code = if e.is::<ClaimConflict>() {
+                ExitCode::Conflict
+            } else {
+                ExitCode::General
+            };
+            std::process::exit(code as i32)
         }
     }
 }
@@ -441,9 +450,23 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             add_label,
             remove_label,
             claim,
+            agent,
+            force,
         } => {
+            let agent =
+                agent.unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "agent".into()));
             mutate(|v| {
                 let i = ensure_mut(v, &id)?;
+                if claim
+                    && !force
+                    && (i.status == Status::Closed
+                        || i.assignee.as_ref().is_some_and(|a| a != &agent))
+                {
+                    return Err(ClaimConflict(format!(
+                        "issue {id} is closed or claimed by another assignee"
+                    ))
+                    .into());
+                }
                 if let Some(s) = status {
                     i.status = s
                 }
@@ -468,8 +491,9 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 }
                 if claim {
                     i.status = Status::InProgress;
-                    i.assignee =
-                        Some(std::env::var("USER").context("USER is required for --claim")?);
+                    i.assignee = Some(agent);
+                    i.closed_at = None;
+                    i.close_reason = None;
                 }
                 i.updated_at = chrono_like_now();
                 Ok(serde_json::to_value(i.clone())?)
@@ -1129,6 +1153,32 @@ fn graph_metrics(issues: &[Issue]) -> HashMap<String, (f64, f64, usize, f64)> {
         })
         .collect()
 }
+#[derive(Debug)]
+struct ClaimConflict(String);
+
+impl std::fmt::Display for ClaimConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ClaimConflict {}
+
+fn human_field(key: &str, value: &serde_json::Value) -> String {
+    let text = value_to_string(value);
+    if key == "status" {
+        let icon = match text.as_str() {
+            "open" => Some(Icon::Info),
+            "in_progress" => Some(Icon::Active),
+            "closed" => Some(Icon::Done),
+            _ => None,
+        };
+        if let Some(icon) = icon {
+            return format!("{icon} {text}");
+        }
+    }
+    text
+}
+
 fn print_data_human(view: &str, value: &serde_json::Value) {
     println!("{}", Style::for_stdout().heading(view));
     if let Some(dot) = value.get("dot").and_then(serde_json::Value::as_str) {
@@ -1140,7 +1190,10 @@ fn print_data_human(view: &str, value: &serde_json::Value) {
             .map(|node| {
                 ["id", "title", "status"]
                     .iter()
-                    .map(|key| node.get(key).map_or_else(String::new, value_to_string))
+                    .map(|key| {
+                        node.get(key)
+                            .map_or_else(String::new, |value| human_field(key, value))
+                    })
                     .collect()
             })
             .collect();
@@ -1176,7 +1229,10 @@ fn print_data_human(view: &str, value: &serde_json::Value) {
             .iter()
             .map(|item| {
                 keys.iter()
-                    .map(|key| item.get(key).map_or_else(String::new, value_to_string))
+                    .map(|key| {
+                        item.get(key)
+                            .map_or_else(String::new, |value| human_field(key, value))
+                    })
                     .collect()
             })
             .collect();
@@ -1184,7 +1240,7 @@ fn print_data_human(view: &str, value: &serde_json::Value) {
     } else if let Some(object) = value.as_object() {
         let fields: Vec<(String, String)> = object
             .iter()
-            .map(|(key, value)| (key.clone(), value_to_string(value)))
+            .map(|(key, value)| (key.clone(), human_field(key, value)))
             .collect();
         let fields: Vec<(&str, &str)> = fields
             .iter()

@@ -465,3 +465,67 @@ fn new_commands_and_output_flags() {
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown["data"]["closeReason"], "done");
 }
+
+#[test]
+fn claims_are_exclusive_and_force_can_override_them() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--json", "create", "--title", "claimable"]);
+    assert!(created.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = data["data"]["id"].as_str().unwrap();
+
+    let spawn = |agent: &str| {
+        Command::new(env!("CARGO_BIN_EXE_seeds"))
+            .args(["update", id, "--claim", "--as", agent])
+            .current_dir(&sandbox.0)
+            .spawn()
+            .unwrap()
+    };
+    let mut alice = spawn("alice");
+    let mut bob = spawn("bob");
+    let mut codes = [
+        alice.wait().unwrap().code().unwrap(),
+        bob.wait().unwrap().code().unwrap(),
+    ];
+    codes.sort();
+    assert_eq!(codes, [0, rhizome::output::ExitCode::Conflict as i32]);
+
+    let shown = sandbox.seeds(&["--json", "show", id]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let owner = shown["data"]["assignee"].as_str().unwrap();
+    assert!(
+        sandbox
+            .seeds(&["update", id, "--claim", "--as", owner])
+            .status
+            .success()
+    );
+    let other = if owner == "alice" { "bob" } else { "alice" };
+    assert_eq!(
+        sandbox
+            .seeds(&["update", id, "--claim", "--as", other])
+            .status
+            .code(),
+        Some(rhizome::output::ExitCode::Conflict as i32)
+    );
+    assert!(
+        sandbox
+            .seeds(&["update", id, "--claim", "--as", other, "--force"])
+            .status
+            .success()
+    );
+    assert!(sandbox.seeds(&["close", id]).status.success());
+    assert_eq!(
+        sandbox
+            .seeds(&["update", id, "--claim", "--as", other])
+            .status
+            .code(),
+        Some(rhizome::output::ExitCode::Conflict as i32)
+    );
+    assert!(
+        sandbox
+            .seeds(&["update", id, "--claim", "--as", other, "--force"])
+            .status
+            .success()
+    );
+}
