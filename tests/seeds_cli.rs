@@ -318,14 +318,150 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
 
     let robot_triage = sandbox.seeds(&["--robot", "triage"]);
     assert!(robot_triage.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&robot_triage.stdout)
-            .lines()
-            .count(),
-        3
-    );
+    let robot_triage: serde_json::Value = serde_json::from_slice(&robot_triage.stdout).unwrap();
+    assert_eq!(robot_triage["data"].as_array().unwrap().len(), 3);
     let robot_graph = sandbox.seeds(&["--robot", "graph"]);
     let robot_graph: serde_json::Value = serde_json::from_slice(&robot_graph.stdout).unwrap();
-    assert_eq!(robot_graph["nodes"].as_array().unwrap().len(), 6);
-    assert_eq!(robot_graph["edges"].as_array().unwrap().len(), 4);
+    assert_eq!(robot_graph["data"]["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(robot_graph["data"]["edges"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn external_changes_deduplication_readiness_and_dot() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let path = sandbox.0.join(".seeds/issues.jsonl");
+    let row = |id: &str, title: &str, status: &str| {
+        format!(
+            r#"{{"id":"{id}","title":"{title}","status":"{status}","priority":2,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}"#
+        )
+    };
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            row("a", "old", "open"),
+            row("b", "closed", "closed"),
+            row("a", "new", "open"),
+            row("c", "active", "in_progress")
+        ),
+    )
+    .unwrap();
+    let output = sandbox.seeds(&["--json", "list", "--ready"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["data"].as_array().unwrap().len(), 1);
+    assert_eq!(data["data"][0]["title"], "new");
+    let dot = sandbox.seeds(&["graph", "--dot"]);
+    assert!(String::from_utf8_lossy(&dot.stdout).starts_with("digraph G"));
+    assert!(
+        sandbox
+            .seeds(&["update", "a", "--title", "changed"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 3);
+}
+
+#[test]
+fn new_commands_and_output_flags() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    assert!(sandbox.0.join(".seeds/config.yaml").exists());
+    assert!(
+        fs::read_to_string(sandbox.0.join(".seeds/.gitignore"))
+            .unwrap()
+            .contains("index.db*")
+    );
+    let created = sandbox.seeds(&[
+        "--json",
+        "create",
+        "--title",
+        "example",
+        "--type",
+        "bug",
+        "--priority",
+        "P1",
+        "--labels",
+        "rust,cli",
+    ]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let data: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = data["data"]["id"].as_str().unwrap();
+    assert_eq!(id.rsplit('-').next().unwrap().len(), 6);
+    assert_eq!(data["data"]["labels"].as_array().unwrap().len(), 2);
+    assert!(
+        sandbox
+            .seeds(&[
+                "update",
+                id,
+                "--status",
+                "in_progress",
+                "--description",
+                "hello",
+                "--add-label",
+                "new"
+            ])
+            .status
+            .success()
+    );
+    for args in [
+        vec!["ready"],
+        vec!["blocked"],
+        vec!["search", "example"],
+        vec!["stats"],
+        vec!["priority"],
+        vec!["insights"],
+        vec!["slack"],
+        vec!["find-cycles"],
+        vec!["doctor", "--fix"],
+        vec!["dep", "list", id],
+        vec!["label", "list", id],
+    ] {
+        assert!(sandbox.seeds(&args).status.success(), "{args:?}");
+    }
+    let failed = sandbox.seeds(&["--robot", "show", "missing"]);
+    let data: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(data["ok"], false);
+    assert!(
+        sandbox
+            .seeds(&["close", id, "--reason", "done"])
+            .status
+            .success()
+    );
+    let list = sandbox.seeds(&["--json", "list"]);
+    let data: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(data["data"].as_array().unwrap().is_empty());
+    assert!(sandbox.seeds(&["--version"]).status.success());
+    let global = sandbox.seeds(&["list", "--robot", "--json", "--all"]);
+    let data: serde_json::Value = serde_json::from_slice(&global.stdout).unwrap();
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["data"].as_array().unwrap().len(), 1);
+    assert!(sandbox.seeds(&["--quiet", "stats"]).stdout.is_empty());
+    let filtered = sandbox.seeds(&[
+        "--json",
+        "list",
+        "--all",
+        "--type",
+        "bug",
+        "--priority",
+        "P1",
+        "--sort",
+        "priority",
+        "--limit",
+        "1",
+    ]);
+    let filtered: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
+    let shown = sandbox.seeds(&["--json", "show", id]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["data"]["closeReason"], "done");
 }
