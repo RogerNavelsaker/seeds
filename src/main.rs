@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
     completions::{self, CompletionShell},
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui::{self, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -18,15 +18,12 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "seeds",
-    about = "Git-native issue tracker with dependency triage"
+    about = "Git-native issue tracker with dependency triage",
+    version
 )]
 struct Cli {
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true)]
-    robot: bool,
-    #[arg(long, global = true, value_name = "MODE")]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,11 +33,11 @@ enum Command {
     Create {
         #[arg(long)]
         title: String,
-        #[arg(long, default_value = "task", value_parser = ["task", "bug", "feature", "epic"])]
+        #[arg(long = "type", default_value = "task", value_parser = ["task", "bug", "feature", "epic"])]
         issue_type: String,
-        #[arg(long, default_value_t=2, value_parser=clap::value_parser!(u8).range(0..=4))]
+        #[arg(long, default_value="2", value_parser=parse_priority)]
         priority: u8,
-        #[arg(long = "labels", alias = "label")]
+        #[arg(long = "labels", alias = "label", value_delimiter = ',')]
         labels: Vec<String>,
         #[arg(long)]
         description: Option<String>,
@@ -54,6 +51,18 @@ enum Command {
         label: Option<String>,
         #[arg(long)]
         ready: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long = "type")]
+        issue_type: Option<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long, value_parser=parse_priority)]
+        priority: Option<u8>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value = "id", value_parser = ["id", "priority", "title", "created", "updated"]) ]
+        sort: String,
     },
     Show {
         id: String,
@@ -62,11 +71,28 @@ enum Command {
         id: String,
         #[arg(long, value_enum)]
         status: Option<Status>,
-        #[arg(long, value_parser=clap::value_parser!(u8).range(0..=4))]
+        #[arg(long, value_parser=parse_priority)]
         priority: Option<u8>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long = "type")]
+        issue_type: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        add_label: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        remove_label: Vec<String>,
+        #[arg(long)]
+        claim: bool,
     },
     Close {
-        id: String,
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        reason: Option<String>,
     },
     Dep {
         #[command(subcommand)]
@@ -90,7 +116,21 @@ enum Command {
         #[arg(long)]
         bottlenecks: bool,
     },
-    Doctor,
+    Priority,
+    Insights,
+    Slack,
+    #[command(name = "find-cycles", alias = "findCycles")]
+    FindCycles,
+    Ready,
+    Blocked,
+    Search {
+        query: String,
+    },
+    Stats,
+    Doctor {
+        #[arg(long)]
+        fix: bool,
+    },
     Completions {
         #[arg(value_enum)]
         shell: Shell,
@@ -107,6 +147,9 @@ enum Shell {
 }
 #[derive(Subcommand)]
 enum DepCommand {
+    List {
+        id: String,
+    },
     Add {
         id: String,
         blocked_by_id: String,
@@ -119,6 +162,9 @@ enum DepCommand {
 }
 #[derive(Subcommand)]
 enum LabelCommand {
+    List {
+        id: String,
+    },
     Add {
         id: String,
         label: String,
@@ -133,6 +179,7 @@ enum LabelCommand {
 #[serde(rename_all = "snake_case")]
 enum Status {
     Open,
+    #[value(alias = "in_progress")]
     InProgress,
     Closed,
 }
@@ -170,6 +217,17 @@ struct Issue {
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
+fn parse_priority(value: &str) -> std::result::Result<u8, String> {
+    let value = value
+        .strip_prefix('P')
+        .or_else(|| value.strip_prefix('p'))
+        .unwrap_or(value);
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|n| *n <= 4)
+        .ok_or_else(|| "priority must be P0 through P4".into())
+}
 fn default_type() -> String {
     "task".into()
 }
@@ -186,16 +244,29 @@ struct TriageItem {
     score: f64,
 }
 
+fn cli_command() -> clap::Command {
+    Cli::command()
+        .mut_arg("json", |arg| arg.global(true))
+        .mut_arg("robot", |arg| arg.global(true))
+        .mut_arg("format", |arg| arg.global(true))
+        .mut_arg("quiet", |arg| arg.global(true))
+}
 #[tokio::main]
 async fn main() -> Result<()> {
-    let output_mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
-        Ok(mode) => mode,
-        Err(message) => {
-            eprintln!("error: {message}");
-            std::process::exit(ExitCode::Usage as i32)
-        }
+    let cli = Cli::from_arg_matches(&cli_command().get_matches())?;
+    let output_mode = cli.output.resolve();
+    let dot = matches!(&cli.command, Command::Graph { dot: true, .. });
+    let quiet = cli.output.quiet;
+    let view = match &cli.command {
+        Command::Triage { .. } => "Triage",
+        Command::Graph { .. } => "Graph",
+        Command::Show { .. } => "Issue",
+        Command::Doctor { .. } => "Doctor",
+        Command::Dep { .. } => "Dependencies",
+        Command::Label { .. } => "Labels",
+        Command::Stats => "Stats",
+        _ => "Issues",
     };
-    let cli = Cli::parse();
     if let Command::Completions { shell } = &cli.command {
         let shell = match *shell {
             Shell::Bash => CompletionShell::Bash,
@@ -204,27 +275,32 @@ async fn main() -> Result<()> {
             Shell::Nushell => CompletionShell::Nushell,
             Shell::Pwsh => CompletionShell::PowerShell,
         };
-        let mut command = Cli::command();
+        let mut command = cli_command();
         let mut output = Vec::new();
         completions::generate_completions(&mut command, shell, &mut output);
         std::io::Write::write_all(&mut std::io::stdout().lock(), &output)?;
         return Ok(());
     }
-    match run(cli.command, matches!(output_mode, OutputMode::Json)).await {
+    match run(cli.command).await {
         Ok(data) => {
-            match output_mode {
-                OutputMode::Json => println!("{}", Envelope::success(data).to_json()?),
-                OutputMode::Robot => print_data(&data),
-                OutputMode::Toon => println!("{}", Envelope::success(data).to_toon()?),
-                OutputMode::Human => print_data_human(&data),
+            if dot {
+                if let Some(dot) = data.get("dot").and_then(serde_json::Value::as_str) {
+                    print!("{dot}");
+                }
+            } else if !quiet {
+                match output_mode {
+                    OutputMode::Human => print_data_human(view, &data),
+                    mode => println!("{}", Envelope::success(data).serialize(mode)?),
+                }
             }
             Ok(())
         }
         Err(e) => {
-            if matches!(output_mode, OutputMode::Json) {
+            if output_mode != OutputMode::Human {
                 println!(
                     "{}",
-                    Envelope::<serde_json::Value>::failure("error", format!("{e:#}")).to_json()?
+                    Envelope::<serde_json::Value>::failure("error", format!("{e:#}"))
+                        .serialize(output_mode)?
                 );
             } else {
                 eprintln!(
@@ -240,22 +316,35 @@ async fn main() -> Result<()> {
         }
     }
 }
-async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
+async fn run(cmd: Command) -> Result<serde_json::Value> {
     let root = store_root()?;
     let _cwd = std::env::current_dir()?;
     std::env::set_current_dir(root)?;
     match cmd {
         Command::Init => {
             fs::create_dir_all(".seeds")?;
-            let p = Path::new(".gitignore");
-            let old = fs::read_to_string(p).unwrap_or_default();
-            if !old.lines().any(|x| x.trim() == ".seeds/index.db*") {
-                let mut s = old;
-                if !s.is_empty() && !s.ends_with('\n') {
-                    s.push('\n')
+            let ignore = Path::new(".seeds/.gitignore");
+            let mut existing = fs::read_to_string(ignore).unwrap_or_default();
+            for pattern in ["lock", "*.lock", "index.db*"] {
+                if !existing.lines().any(|line| line.trim() == pattern) {
+                    if !existing.is_empty() && !existing.ends_with('\n') {
+                        existing.push('\n');
+                    }
+                    existing.push_str(pattern);
+                    existing.push('\n');
                 }
-                s.push_str(".seeds/index.db*\n");
-                fs::write(p, s)?;
+            }
+            fs::write(ignore, existing)?;
+            if !Path::new(".seeds/config.yaml").exists() {
+                let project = std::env::current_dir()?
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("seeds")
+                    .to_owned();
+                fs::write(
+                    ".seeds/config.yaml",
+                    serde_yaml::to_string(&Config { project })?,
+                )?;
             }
             if !Path::new(DATA).exists() {
                 jsonl::atomic_write(DATA, b"")?;
@@ -272,7 +361,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             assignee,
         } => {
             mutate(|issues| {
-                let id = next_id(issues);
+                let id = next_id(issues)?;
                 let now = chrono_like_now();
                 let issue = Issue {
                     id: id.clone(),
@@ -300,15 +389,41 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             status,
             label,
             ready,
+            all,
+            issue_type,
+            assignee,
+            priority,
+            limit,
+            sort,
         } => {
             let issues = load_indexed().await?;
-            let out: Vec<_> = issues
+            let mut out: Vec<_> = issues
                 .iter()
-                .filter(|i| status.is_none_or(|s| i.status == s))
+                .filter(|i| status.map_or(all || i.status != Status::Closed, |s| i.status == s))
+                .filter(|i| issue_type.as_ref().is_none_or(|t| &i.issue_type == t))
+                .filter(|i| {
+                    assignee
+                        .as_ref()
+                        .is_none_or(|a| i.assignee.as_ref() == Some(a))
+                })
+                .filter(|i| priority.is_none_or(|p| i.priority == p))
                 .filter(|i| label.as_ref().is_none_or(|l| i.labels.contains(l)))
                 .filter(|i| !ready || is_ready(i, &issues))
                 .cloned()
                 .collect();
+            out.sort_by(|a, b| {
+                match sort.as_str() {
+                    "priority" => a.priority.cmp(&b.priority),
+                    "title" => a.title.cmp(&b.title),
+                    "created" => a.created_at.cmp(&b.created_at),
+                    "updated" => a.updated_at.cmp(&b.updated_at),
+                    _ => a.id.cmp(&b.id),
+                }
+                .then(a.id.cmp(&b.id))
+            });
+            if let Some(limit) = limit {
+                out.truncate(limit);
+            }
             Ok(serde_json::to_value(out)?)
         }
         Command::Show { id } => {
@@ -319,6 +434,13 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             id,
             status,
             priority,
+            title,
+            description,
+            assignee,
+            issue_type,
+            add_label,
+            remove_label,
+            claim,
         } => {
             mutate(|v| {
                 let i = ensure_mut(v, &id)?;
@@ -328,24 +450,66 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
                 if let Some(p) = priority {
                     i.priority = p
                 }
+                if let Some(title) = title {
+                    i.title = title;
+                }
+                if let Some(description) = description {
+                    i.description = Some(description);
+                }
+                if let Some(assignee) = assignee {
+                    i.assignee = Some(assignee);
+                }
+                if let Some(issue_type) = issue_type {
+                    i.issue_type = issue_type;
+                }
+                i.labels.extend(add_label);
+                for label in remove_label {
+                    i.labels.remove(&label);
+                }
+                if claim {
+                    i.status = Status::InProgress;
+                    i.assignee =
+                        Some(std::env::var("USER").context("USER is required for --claim")?);
+                }
                 i.updated_at = chrono_like_now();
                 Ok(serde_json::to_value(i.clone())?)
             })
             .await
         }
-        Command::Close { id } => {
+        Command::Close { ids, reason } => {
             mutate(|v| {
-                let i = ensure_mut(v, &id)?;
-                i.status = Status::Closed;
-                i.closed_at = Some(chrono_like_now());
-                i.updated_at = chrono_like_now();
-                Ok(serde_json::to_value(i.clone())?)
+                for id in &ids {
+                    ensure(v, id)?;
+                }
+                let mut closed = Vec::new();
+                for id in ids {
+                    let i = ensure_mut(v, &id)?;
+                    i.status = Status::Closed;
+                    i.closed_at = Some(chrono_like_now());
+                    i.updated_at = chrono_like_now();
+                    if reason.is_some() {
+                        i.close_reason = reason.clone();
+                    }
+                    closed.push(i.clone());
+                }
+                if closed.len() == 1 {
+                    Ok(serde_json::to_value(&closed[0])?)
+                } else {
+                    Ok(serde_json::to_value(closed)?)
+                }
             })
             .await
+        }
+        Command::Dep {
+            command: DepCommand::List { id },
+        } => {
+            let v = load_indexed().await?;
+            Ok(serde_json::to_value(&ensure(&v, &id)?.dependencies)?)
         }
         Command::Dep { command } => {
             mutate(|v| {
                 match command {
+                    DepCommand::List { .. } => unreachable!(),
                     DepCommand::Add { id, blocked_by_id } => {
                         ensure(v, &id)?;
                         ensure(v, &blocked_by_id)?;
@@ -380,9 +544,16 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
             })
             .await
         }
+        Command::Label {
+            command: LabelCommand::List { id },
+        } => {
+            let v = load_indexed().await?;
+            Ok(serde_json::to_value(&ensure(&v, &id)?.labels)?)
+        }
         Command::Label { command } => {
             mutate(|v| {
                 match command {
+                    LabelCommand::List { .. } => unreachable!(),
                     LabelCommand::Add { id, label } => {
                         let issue = ensure_mut(v, &id)?;
                         issue.labels.insert(label);
@@ -451,7 +622,7 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
                 .into_iter()
                 .filter(|i| !open_only || i.status != Status::Closed)
                 .collect();
-            if dot && !json_mode {
+            if dot {
                 let mut out = String::from(
                     "digraph G {\n  node [shape=box, style=rounded, fontname=\"sans-serif\"];\n  edge [fontname=\"sans-serif\"];\n  rankdir=LR;\n",
                 );
@@ -520,7 +691,110 @@ async fn run(cmd: Command, json_mode: bool) -> Result<serde_json::Value> {
                 .collect();
             Ok(serde_json::json!({"nodes":nodes,"edges":edges}))
         }
-        Command::Doctor => {
+        Command::Priority | Command::Insights | Command::Slack | Command::FindCycles => {
+            let issues = load_indexed().await?;
+            let metrics = graph_metrics(&issues);
+            let cycles = find_cycles(&issues);
+            match cmd {
+                Command::FindCycles => Ok(serde_json::to_value(cycles)?),
+                Command::Insights => Ok(
+                    serde_json::json!({"issues": issues.len(), "edges": issues.iter().map(|i| i.dependencies.len()).sum::<usize>(), "cycles": cycles, "ready": issues.iter().filter(|i| is_ready(i, &issues)).count()}),
+                ),
+                Command::Priority => {
+                    let mut ranked: Vec<_> = issues.iter().filter(|i| i.status != Status::Closed).map(|i| serde_json::json!({"id": i.id, "title": i.title, "priority": i.priority, "score": metrics[&i.id].3})).collect();
+                    ranked.sort_by(|a, b| {
+                        b["score"]
+                            .as_f64()
+                            .unwrap_or_default()
+                            .total_cmp(&a["score"].as_f64().unwrap_or_default())
+                            .then(a["id"].as_str().cmp(&b["id"].as_str()))
+                    });
+                    Ok(serde_json::to_value(ranked)?)
+                }
+                Command::Slack => {
+                    if !cycles.is_empty() {
+                        bail!("slack is undefined for cyclic dependency graphs");
+                    }
+                    let max = metrics.values().map(|v| v.2).max().unwrap_or(0);
+                    let mut depths: HashMap<&str, usize> = HashMap::new();
+                    fn depth<'a>(
+                        id: &'a str,
+                        issues: &'a [Issue],
+                        memo: &mut HashMap<&'a str, usize>,
+                    ) -> usize {
+                        if let Some(value) = memo.get(id) {
+                            return *value;
+                        }
+                        let result = issues
+                            .iter()
+                            .find(|i| i.id == id)
+                            .map(|i| {
+                                i.dependencies
+                                    .iter()
+                                    .filter(|d| issues.iter().any(|x| &x.id == *d))
+                                    .map(|d| 1 + depth(d, issues, memo))
+                                    .max()
+                                    .unwrap_or(0)
+                            })
+                            .unwrap_or(0);
+                        memo.insert(id, result);
+                        result
+                    }
+                    Ok(serde_json::to_value(issues.iter().map(|i| serde_json::json!({"id": i.id, "slack": max.saturating_sub(depth(&i.id, &issues, &mut depths) + metrics[&i.id].2)})).collect::<Vec<_>>())?)
+                }
+                _ => unreachable!(),
+            }
+        }
+        Command::Ready | Command::Blocked | Command::Search { .. } | Command::Stats => {
+            let issues = load_indexed().await?;
+            match cmd {
+                Command::Ready => Ok(serde_json::to_value(
+                    issues
+                        .iter()
+                        .filter(|i| is_ready(i, &issues))
+                        .collect::<Vec<_>>(),
+                )?),
+                Command::Blocked => Ok(serde_json::to_value(
+                    issues
+                        .iter()
+                        .filter(|i| {
+                            i.status != Status::Closed
+                                && !i.dependencies.iter().all(|d| {
+                                    issues
+                                        .iter()
+                                        .find(|x| &x.id == d)
+                                        .is_none_or(|x| x.status == Status::Closed)
+                                })
+                        })
+                        .collect::<Vec<_>>(),
+                )?),
+                Command::Search { query } => {
+                    let q = query.to_lowercase();
+                    Ok(serde_json::to_value(
+                        issues
+                            .iter()
+                            .filter(|i| {
+                                i.title.to_lowercase().contains(&q)
+                                    || i.description
+                                        .as_ref()
+                                        .is_some_and(|d| d.to_lowercase().contains(&q))
+                            })
+                            .collect::<Vec<_>>(),
+                    )?)
+                }
+                Command::Stats => Ok(
+                    serde_json::json!({"total":issues.len(), "open":issues.iter().filter(|i| i.status == Status::Open).count(), "inProgress":issues.iter().filter(|i| i.status == Status::InProgress).count(), "closed":issues.iter().filter(|i| i.status == Status::Closed).count(), "ready":issues.iter().filter(|i| is_ready(i, &issues)).count()}),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Command::Doctor { fix } => {
+            if fix {
+                fs::create_dir_all(".seeds")?;
+                let _lock =
+                    FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
+                refresh().await?;
+            }
             let source = index::Source {
                 path: PathBuf::from(".seeds/index.db.source.jsonl"),
             };
@@ -550,13 +824,20 @@ fn load() -> Result<Vec<Issue>> {
     while let Some(i) = r.read_next::<Issue>()? {
         v.push(i)
     }
+    dedupe(&mut v);
     Ok(v)
 }
+fn dedupe(issues: &mut Vec<Issue>) {
+    let mut seen = HashSet::new();
+    issues.reverse();
+    issues.retain(|issue| seen.insert(issue.id.clone()));
+    issues.reverse();
+}
 async fn load_indexed() -> Result<Vec<Issue>> {
+    fs::create_dir_all(".seeds")?;
+    let _lock = FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
+    refresh().await?;
     let path = Path::new(".seeds/index.db");
-    if !path.exists() {
-        return load();
-    }
     let db = turso::Builder::new_local(path.to_string_lossy().as_ref())
         .build()
         .await?;
@@ -575,6 +856,7 @@ async fn mutate(
     let _lock = FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
     let mut v = load()?;
     let out = f(&mut v)?;
+    dedupe(&mut v);
     jsonl::atomic_write_jsonl(DATA, &v)?;
     refresh().await?;
     Ok(out)
@@ -591,7 +873,11 @@ async fn refresh() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let source = ".seeds/index.db.source.jsonl";
-    let source_bytes = serde_json::to_vec(&rows)?;
+    let mut source_bytes = Vec::new();
+    for row in &rows {
+        serde_json::to_writer(&mut source_bytes, row)?;
+        source_bytes.push(b'\n');
+    }
     if fs::read(source).ok().as_deref() != Some(source_bytes.as_slice()) {
         jsonl::atomic_write_jsonl(source, &rows)?;
     }
@@ -624,21 +910,48 @@ fn ensure_mut<'a>(v: &'a mut [Issue], id: &str) -> Result<&'a mut Issue> {
         .find(|i| i.id == id)
         .with_context(|| format!("issue not found: {id}"))
 }
-fn next_id(v: &[Issue]) -> String {
-    let n = v
-        .iter()
-        .filter_map(|i| i.id.strip_prefix("sd-")?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    format!("sd-{n:04}")
+#[derive(Serialize, Deserialize)]
+struct Config {
+    project: String,
+}
+fn next_id(v: &[Issue]) -> Result<String> {
+    let project = if Path::new(".seeds/config.yaml").exists() {
+        serde_yaml::from_str::<Config>(&fs::read_to_string(".seeds/config.yaml")?)?.project
+    } else {
+        std::env::current_dir()?
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("seeds")
+            .to_owned()
+    };
+    if project.is_empty()
+        || !project
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("invalid project name in .seeds/config.yaml");
+    }
+    for _ in 0..100 {
+        let mut bytes = [0u8; 3];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("random ID generation failed: {e}"))?;
+        let id = format!(
+            "{}-{:02x}{:02x}{:02x}",
+            project, bytes[0], bytes[1], bytes[2]
+        );
+        if !v.iter().any(|i| i.id == id) {
+            return Ok(id);
+        }
+    }
+    bail!("unable to generate a unique issue ID")
 }
 fn is_ready(i: &Issue, v: &[Issue]) -> bool {
-    i.dependencies.iter().all(|d| {
-        v.iter()
-            .find(|x| &x.id == d)
-            .is_none_or(|x| x.status == Status::Closed)
-    })
+    i.status == Status::Open
+        && i.dependencies.iter().all(|d| {
+            v.iter()
+                .find(|x| &x.id == d)
+                .is_none_or(|x| x.status == Status::Closed)
+        })
 }
 fn has_cycle(v: &[Issue]) -> bool {
     fn visit(
@@ -666,6 +979,35 @@ fn has_cycle(v: &[Issue]) -> bool {
     }
     let (mut g, mut b) = (HashSet::new(), HashSet::new());
     v.iter().any(|i| visit(&i.id, v, &mut g, &mut b))
+}
+fn find_cycles(issues: &[Issue]) -> Vec<Vec<String>> {
+    fn visit(
+        start: &str,
+        id: &str,
+        issues: &[Issue],
+        path: &mut Vec<String>,
+        cycles: &mut BTreeSet<Vec<String>>,
+    ) {
+        if id == start && !path.is_empty() {
+            cycles.insert(path.clone());
+            return;
+        }
+        if id < start || path.iter().any(|node| node == id) {
+            return;
+        }
+        if let Some(issue) = issues.iter().find(|issue| issue.id == id) {
+            path.push(id.to_owned());
+            for dep in &issue.dependencies {
+                visit(start, dep, issues, path, cycles);
+            }
+            path.pop();
+        }
+    }
+    let mut cycles = BTreeSet::new();
+    for issue in issues {
+        visit(&issue.id, &issue.id, issues, &mut Vec::new(), &mut cycles);
+    }
+    cycles.into_iter().collect()
 }
 fn graph_metrics(issues: &[Issue]) -> HashMap<String, (f64, f64, usize, f64)> {
     let n = issues.len();
@@ -787,35 +1129,58 @@ fn graph_metrics(issues: &[Issue]) -> HashMap<String, (f64, f64, usize, f64)> {
         })
         .collect()
 }
-fn print_data(v: &serde_json::Value) {
-    if let Some(dot) = v.get("dot").and_then(serde_json::Value::as_str) {
-        print!("{dot}");
-    } else if let Some(a) = v.as_array() {
-        for i in a {
-            println!("{}", serde_json::to_string(i).unwrap_or_default())
-        }
-    } else {
-        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default())
-    }
-}
-
-fn print_data_human(value: &serde_json::Value) {
+fn print_data_human(view: &str, value: &serde_json::Value) {
+    println!("{}", Style::for_stdout().heading(view));
     if let Some(dot) = value.get("dot").and_then(serde_json::Value::as_str) {
         print!("{dot}");
+    } else if view == "Graph" && value.get("nodes").is_some() {
+        let nodes = value["nodes"].as_array().cloned().unwrap_or_default();
+        let rows: Vec<_> = nodes
+            .iter()
+            .map(|node| {
+                ["id", "title", "status"]
+                    .iter()
+                    .map(|key| node.get(key).map_or_else(String::new, value_to_string))
+                    .collect()
+            })
+            .collect();
+        println!("{}", ui::table(&["ID", "Title", "Status"], &rows));
+        if let Some(edges) = value["edges"].as_array() {
+            for edge in edges {
+                println!(
+                    "{} -> {}",
+                    value_to_string(&edge["source"]),
+                    value_to_string(&edge["target"])
+                );
+            }
+        }
     } else if let Some(items) = value.as_array() {
+        if items.iter().all(|item| item.is_string()) {
+            for item in items {
+                println!("{}", value_to_string(item));
+            }
+            return;
+        }
+        let (keys, headers): (&[&str], &[&str]) = if view == "Triage" {
+            (
+                &["id", "title", "priority", "score", "criticalPathLength"],
+                &["ID", "Title", "Priority", "Score", "Critical path"],
+            )
+        } else {
+            (
+                &["id", "title", "status", "priority", "type"],
+                &["ID", "Title", "Status", "Priority", "Type"],
+            )
+        };
         let rows: Vec<Vec<String>> = items
             .iter()
             .map(|item| {
-                ["id", "title", "status", "priority", "type"]
-                    .iter()
+                keys.iter()
                     .map(|key| item.get(key).map_or_else(String::new, value_to_string))
                     .collect()
             })
             .collect();
-        println!(
-            "{}",
-            ui::table(&["ID", "Title", "Status", "Priority", "Type"], &rows)
-        );
+        println!("{}", ui::table(headers, &rows));
     } else if let Some(object) = value.as_object() {
         let fields: Vec<(String, String)> = object
             .iter()
@@ -825,7 +1190,7 @@ fn print_data_human(value: &serde_json::Value) {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        println!("{}", ui::sections(&[("", &fields)]));
+        println!("{}", ui::sections(&[(view, &fields)]));
     } else {
         println!("{}", value);
     }
@@ -892,6 +1257,15 @@ mod tests {
             issue("sd-2", &["sd-1"], Status::Open),
         ];
         assert!(has_cycle(&v));
+    }
+    #[test]
+    fn reports_overlapping_cycles() {
+        let v = vec![
+            issue("a", &["b", "c"], Status::Open),
+            issue("b", &["a"], Status::Open),
+            issue("c", &["a"], Status::Open),
+        ];
+        assert_eq!(find_cycles(&v), vec![vec!["a", "b"], vec!["a", "c"]]);
     }
     #[test]
     fn terrarium_metrics_rank_long_dependency_paths() {
