@@ -40,7 +40,7 @@ fn toon_format_is_accepted_by_cli() {
     assert!(sandbox.seeds(&["init"]).status.success());
     assert!(
         sandbox
-            .seeds(&["--json", "create", "--title", "toon issue"])
+            .seeds(&["--format", "json", "create", "--title", "toon issue"])
             .status
             .success()
     );
@@ -90,7 +90,7 @@ fn doctor_reports_initialized_store_health() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let output = sandbox.seeds(&["--json", "doctor"]);
+    let output = sandbox.seeds(&["--format", "json", "doctor"]);
     assert!(
         output.status.success(),
         "{}",
@@ -114,13 +114,13 @@ fn corrupt_index_database_is_rebuilt_on_mutation() {
     );
     fs::write(sandbox.0.join(".seeds/index.db"), b"corrupt database bytes").unwrap();
 
-    let created = sandbox.seeds(&["--json", "create", "--title", "recovered issue"]);
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "recovered issue"]);
     assert!(
         created.status.success(),
         "{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    let listed = sandbox.seeds(&["--json", "list"]);
+    let listed = sandbox.seeds(&["--format", "json", "list"]);
     assert!(
         listed.status.success(),
         "{}",
@@ -180,7 +180,7 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         String::from_utf8_lossy(&init.stderr)
     );
     let created = sandbox.seeds(&[
-        "--json",
+        "--format", "json",
         "create",
         "--title",
         "new issue",
@@ -269,7 +269,7 @@ fn upstream_jsonl_ingests_and_mutations_preserve_schema_and_rebuild_index() {
         "Infrastructure files created: version-bump.ts (atomic semver bump with rollback), CHANGELOG.md (Keep a Changelog), README.md (comprehensive project docs)"
     );
     assert!(sandbox.0.join(".seeds/index.db").exists());
-    let indexed = sandbox.seeds(&["--json", "show", "seeds-0tk"]);
+    let indexed = sandbox.seeds(&["--format", "json", "show", "seeds-0tk"]);
     let indexed: serde_json::Value = serde_json::from_slice(&indexed.stdout).unwrap();
     assert_eq!(indexed["data"]["id"], "seeds-0tk");
 }
@@ -284,7 +284,7 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     )
     .unwrap();
 
-    let triage = sandbox.seeds(&["--json", "triage"]);
+    let triage = sandbox.seeds(&["--format", "json", "triage"]);
     assert!(
         triage.status.success(),
         "{}",
@@ -297,11 +297,11 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     assert_eq!(issues[0]["criticalPathLength"], 2);
     assert!(issues[0]["score"].as_f64().unwrap() > issues[1]["score"].as_f64().unwrap());
 
-    let limited = sandbox.seeds(&["--json", "triage", "--limit", "2"]);
+    let limited = sandbox.seeds(&["--format", "json", "triage", "--limit", "2"]);
     let limited: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
     assert_eq!(limited["data"].as_array().unwrap().len(), 2);
 
-    let graph = sandbox.seeds(&["--json", "graph"]);
+    let graph = sandbox.seeds(&["--format", "json", "graph"]);
     assert!(
         graph.status.success(),
         "{}",
@@ -311,7 +311,7 @@ fn terrarium_fixture_matches_triage_ranking_graph_and_machine_outputs() {
     assert_eq!(graph["data"]["nodes"].as_array().unwrap().len(), 6);
     assert_eq!(graph["data"]["edges"].as_array().unwrap().len(), 4);
 
-    let open_graph = sandbox.seeds(&["--json", "graph", "--open-only"]);
+    let open_graph = sandbox.seeds(&["--format", "json", "graph", "--open-only"]);
     let open_graph: serde_json::Value = serde_json::from_slice(&open_graph.stdout).unwrap();
     assert_eq!(open_graph["data"]["nodes"].as_array().unwrap().len(), 5);
     assert_eq!(open_graph["data"]["edges"].as_array().unwrap().len(), 3);
@@ -347,7 +347,7 @@ fn external_changes_deduplication_readiness_and_dot() {
         ),
     )
     .unwrap();
-    let output = sandbox.seeds(&["--json", "list", "--ready"]);
+    let output = sandbox.seeds(&["--format", "json", "list", "--ready"]);
     assert!(
         output.status.success(),
         "{}",
@@ -378,7 +378,7 @@ fn new_commands_and_output_flags() {
             .contains("index.db*")
     );
     let created = sandbox.seeds(&[
-        "--json",
+        "--format", "json",
         "create",
         "--title",
         "example",
@@ -437,17 +437,17 @@ fn new_commands_and_output_flags() {
             .status
             .success()
     );
-    let list = sandbox.seeds(&["--json", "list"]);
+    let list = sandbox.seeds(&["--format", "json", "list"]);
     let data: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert!(data["data"].as_array().unwrap().is_empty());
     assert!(sandbox.seeds(&["--version"]).status.success());
-    let global = sandbox.seeds(&["list", "--robot", "--json", "--all"]);
+    let global = sandbox.seeds(&["list", "--robot", "--format", "json", "--all"]);
     let data: serde_json::Value = serde_json::from_slice(&global.stdout).unwrap();
     assert_eq!(data["ok"], true);
     assert_eq!(data["data"].as_array().unwrap().len(), 1);
     assert!(sandbox.seeds(&["--quiet", "stats"]).stdout.is_empty());
     let filtered = sandbox.seeds(&[
-        "--json",
+        "--format", "json",
         "list",
         "--all",
         "--type",
@@ -461,7 +461,7 @@ fn new_commands_and_output_flags() {
     ]);
     let filtered: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
     assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
-    let shown = sandbox.seeds(&["--json", "show", id]);
+    let shown = sandbox.seeds(&["--format", "json", "show", id]);
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown["data"]["closeReason"], "done");
 }
@@ -470,7 +470,7 @@ fn new_commands_and_output_flags() {
 fn claims_are_exclusive_and_force_can_override_them() {
     let sandbox = Sandbox::new();
     assert!(sandbox.seeds(&["init"]).status.success());
-    let created = sandbox.seeds(&["--json", "create", "--title", "claimable"]);
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "claimable"]);
     assert!(created.status.success());
     let data: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
     let id = data["data"]["id"].as_str().unwrap();
@@ -491,7 +491,7 @@ fn claims_are_exclusive_and_force_can_override_them() {
     codes.sort();
     assert_eq!(codes, [0, rhizome::output::ExitCode::Conflict as i32]);
 
-    let shown = sandbox.seeds(&["--json", "show", id]);
+    let shown = sandbox.seeds(&["--format", "json", "show", id]);
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     let owner = shown["data"]["assignee"].as_str().unwrap();
     assert!(
