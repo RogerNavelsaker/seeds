@@ -31,6 +31,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+        path: Option<PathBuf>,
+    },
     Create {
         #[arg(long)]
         title: String,
@@ -343,6 +349,33 @@ async fn main() -> Result<std::process::ExitCode> {
         }
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if let Command::MergeDriver {
+        base,
+        ours,
+        theirs,
+        path: _,
+    } = &cli.command
+    {
+        match run_merge_driver(base, ours, theirs) {
+            Ok(()) => return Ok(std::process::ExitCode::SUCCESS),
+            Err(e) => {
+                let code = if e.is::<MergeConflict>() {
+                    ExitCode::Conflict
+                } else {
+                    ExitCode::General
+                };
+                eprintln!(
+                    "{}",
+                    ui::diagnostic(
+                        ui::DiagnosticLevel::Error,
+                        &format!("{e:#}"),
+                        Style::for_stdout()
+                    )
+                );
+                return Ok(std::process::ExitCode::from(code as u8));
+            }
+        }
+    }
     match run(cli.command).await {
         Ok(data) => {
             if dot {
@@ -382,6 +415,204 @@ async fn main() -> Result<std::process::ExitCode> {
             Ok(std::process::ExitCode::from(code as u8))
         }
     }
+}
+
+#[derive(Debug)]
+struct MergeConflict(String);
+
+impl std::fmt::Display for MergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeConflict {}
+
+fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path) -> Result<()> {
+    let base_s = fs::read_to_string(base)
+        .with_context(|| format!("failed to read base file {}", base.display()))?;
+    let ours_s = fs::read_to_string(ours)
+        .with_context(|| format!("failed to read ours file {}", ours.display()))?;
+    let theirs_s = fs::read_to_string(theirs)
+        .with_context(|| format!("failed to read theirs file {}", theirs.display()))?;
+    match rhizome::merge::merge_jsonl_3way(&base_s, &ours_s, &theirs_s) {
+        Ok(merged) => {
+            jsonl::atomic_write(ours, merged.as_bytes())
+                .with_context(|| format!("failed to write merged output to {}", ours.display()))?;
+            Ok(())
+        }
+        Err(rhizome::merge::MergeError::Conflicts(conflicts)) => Err(anyhow::Error::new(
+            MergeConflict(format!("merge conflict on {} row(s)", conflicts.len())),
+        )),
+        Err(e) => Err(anyhow::Error::new(e)),
+    }
+}
+
+fn is_inside_git_work_tree(root: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
+fn update_gitattributes(root: &Path) -> Result<()> {
+    let gitattributes_path = root.join(".gitattributes");
+    let existing = fs::read_to_string(&gitattributes_path).unwrap_or_default();
+
+    let mut targets = vec![".seeds/issues.jsonl"];
+    for optional in [".seeds/templates.jsonl", ".seeds/plans.jsonl"] {
+        if root.join(optional).exists() {
+            targets.push(optional);
+        }
+    }
+
+    let mut seen_targets = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let mut tokens = line.split_whitespace();
+        if let Some(first) = tokens.next() {
+            let rest: Vec<&str> = tokens.collect();
+            let is_seeds_jsonl = first.starts_with(".seeds/") && first.ends_with(".jsonl");
+            if is_seeds_jsonl && rest.iter().any(|t| t.starts_with("merge=")) {
+                seen_targets.insert(first.to_owned());
+                if rest.contains(&"merge=union") {
+                    let updated_rest: Vec<&str> = rest
+                        .into_iter()
+                        .map(|t| if t == "merge=union" { "merge=seeds-jsonl" } else { t })
+                        .collect();
+                    lines.push(format!("{first} {}", updated_rest.join(" ")));
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_owned());
+    }
+
+    for target in targets {
+        if !seen_targets.contains(target) {
+            lines.push(format!("{target} merge=seeds-jsonl"));
+        }
+    }
+
+    let mut content = lines.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    jsonl::atomic_write(&gitattributes_path, content.as_bytes())?;
+    Ok(())
+}
+
+fn register_git_merge_driver(root: &Path) -> Result<()> {
+    if !is_inside_git_work_tree(root) {
+        return Ok(());
+    }
+    let root_str = root.to_string_lossy();
+    let name_out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &root_str,
+            "config",
+            "merge.seeds-jsonl.name",
+            "seeds JSONL 3-way merge by row id",
+        ])
+        .output()?;
+    if !name_out.status.success() {
+        bail!(
+            "git config merge.seeds-jsonl.name failed: {}",
+            String::from_utf8_lossy(&name_out.stderr).trim()
+        );
+    }
+    let driver_out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &root_str,
+            "config",
+            "merge.seeds-jsonl.driver",
+            "seeds merge-driver %O %A %B %P",
+        ])
+        .output()?;
+    if !driver_out.status.success() {
+        bail!(
+            "git config merge.seeds-jsonl.driver failed: {}",
+            String::from_utf8_lossy(&driver_out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn check_merge_strategy(root: &Path) -> serde_json::Value {
+    let in_git = is_inside_git_work_tree(root);
+    let root_str = root.to_string_lossy();
+
+    let attribute = if in_git {
+        std::process::Command::new("git")
+            .args(["-C", &root_str, "check-attr", "merge", "--", ".seeds/issues.jsonl"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let s = String::from_utf8_lossy(&out.stdout);
+                s.trim()
+                    .rsplit_once("merge: ")
+                    .map(|(_, val)| val.trim().to_owned())
+            })
+            .map(|val| {
+                if val == "unspecified" || val == "unset" {
+                    "missing".to_owned()
+                } else {
+                    val
+                }
+            })
+            .unwrap_or_else(|| "missing".to_owned())
+    } else {
+        fs::read_to_string(root.join(".gitattributes"))
+            .ok()
+            .and_then(|content| {
+                content.lines().find_map(|line| {
+                    let mut tokens = line.split_whitespace();
+                    if tokens.next()? == ".seeds/issues.jsonl" {
+                        tokens
+                            .find_map(|t| t.strip_prefix("merge="))
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| "missing".to_owned())
+    };
+
+    let driver = if in_git {
+        std::process::Command::new("git")
+            .args(["-C", &root_str, "config", "--get", "merge.seeds-jsonl.driver"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let status = if attribute == "missing" {
+        "missing"
+    } else if attribute == "union" {
+        "merge=union"
+    } else if in_git && driver.is_none() {
+        "unregistered"
+    } else if attribute == "seeds-jsonl" {
+        "ok"
+    } else {
+        attribute.as_str()
+    };
+
+    serde_json::json!({
+        "status": status,
+        "attribute": attribute,
+        "driver": driver,
+    })
 }
 
 async fn run(cmd: Command) -> Result<serde_json::Value> {
@@ -431,6 +662,8 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             if !data_path.exists() {
                 jsonl::atomic_write(&data_path, b"")?;
             }
+            update_gitattributes(&root)?;
+            register_git_merge_driver(&root)?;
             refresh(&root).await?;
             Ok(serde_json::json!({"initialized":true,"path":DATA}))
         }
@@ -913,11 +1146,13 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             };
             let report = rhizome::doctor::doctor(&seeds_dir, &lock_path, &db_path, &[source], 1)
                 .await?;
+            let merge_strategy = check_merge_strategy(&root);
             Ok(serde_json::json!({
                 "storeRootExists": report.store_root_exists,
                 "lockWritable": report.lock_writable,
                 "indexFresh": report.index_fresh,
                 "schemaVersion": report.schema_version,
+                "mergeStrategy": merge_strategy,
             }))
         }
         Command::Prime => {
@@ -1093,7 +1328,9 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 "changed": diff.changed,
             }))
         }
-        Command::Completions { .. } | Command::Capabilities => unreachable!("handled before run"),
+        Command::Completions { .. } | Command::Capabilities | Command::MergeDriver { .. } => {
+            unreachable!("handled before run")
+        }
     }
 }
 
