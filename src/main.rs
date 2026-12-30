@@ -60,7 +60,7 @@ enum Command {
         ready: bool,
         #[arg(long)]
         all: bool,
-        #[arg(long = "type")]
+        #[arg(long = "type", value_parser = ["task", "bug", "feature", "epic"])]
         issue_type: Option<String>,
         #[arg(long)]
         assignee: Option<String>,
@@ -86,7 +86,7 @@ enum Command {
         description: Option<String>,
         #[arg(long)]
         assignee: Option<String>,
-        #[arg(long = "type")]
+        #[arg(long = "type", value_parser = ["task", "bug", "feature", "epic"])]
         issue_type: Option<String>,
         #[arg(long, value_delimiter = ',')]
         add_label: Vec<String>,
@@ -293,13 +293,16 @@ async fn main() -> Result<std::process::ExitCode> {
                 err.print()?;
                 return Ok(std::process::ExitCode::SUCCESS);
             }
-            let mode = detect_machine_mode();
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let mode = OutputMode::for_stdout(args.iter().map(String::as_str))
+                .unwrap_or(OutputMode::Table);
+            let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
             if mode != OutputMode::Table {
                 rhizome::output::emit_failure(
                     mode,
                     rhizome::output::ErrorCode::Usage,
                     &err.to_string(),
-                    false,
+                    quiet,
                 )?;
                 return Ok(std::process::ExitCode::from(ExitCode::Usage as u8));
             }
@@ -343,8 +346,10 @@ async fn main() -> Result<std::process::ExitCode> {
     match run(cli.command).await {
         Ok(data) => {
             if dot {
-                if let Some(dot) = data.get("dot").and_then(serde_json::Value::as_str) {
-                    print!("{dot}");
+                if !quiet {
+                    if let Some(dot) = data.get("dot").and_then(serde_json::Value::as_str) {
+                        print!("{dot}");
+                    }
                 }
             } else if !quiet {
                 match output_mode {
@@ -379,37 +384,17 @@ async fn main() -> Result<std::process::ExitCode> {
     }
 }
 
-fn detect_machine_mode() -> OutputMode {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--robot") {
-        return OutputMode::Json;
-    }
-    for pair in args.windows(2) {
-        if pair[0] == "--format" {
-            match pair[1].as_str() {
-                "json" => return OutputMode::Json,
-                "toon" => return OutputMode::Toon,
-                _ => {}
-            }
-        }
-    }
-    for arg in &args {
-        if let Some(val) = arg.strip_prefix("--format=") {
-            match val {
-                "json" => return OutputMode::Json,
-                "toon" => return OutputMode::Toon,
-                _ => {}
-            }
-        }
-    }
-    OutputMode::Table
-}
 async fn run(cmd: Command) -> Result<serde_json::Value> {
     let root = store_root()?;
     match cmd {
         Command::Init => {
             let seeds_dir = root.join(".seeds");
             fs::create_dir_all(&seeds_dir)?;
+            let _lock = FileLock::acquire(
+                seeds_dir.join("lock"),
+                LockMode::Exclusive,
+                Duration::from_secs(5),
+            )?;
             let ignore = seeds_dir.join(".gitignore");
             let mut existing = fs::read_to_string(&ignore).unwrap_or_default();
             for pattern in ["lock", "*.lock", "index.db*"] {
@@ -961,6 +946,19 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 Duration::from_secs(5),
             )?;
             let _issues = load(&root)?;
+            let staged_other = std::process::Command::new("git")
+                .args(["diff", "--cached", "--name-only", "--", ":!.seeds"])
+                .current_dir(&root)
+                .output()?;
+            if !staged_other.status.success() {
+                bail!(
+                    "git diff --cached failed: {}",
+                    String::from_utf8_lossy(&staged_other.stderr).trim()
+                );
+            }
+            if !String::from_utf8_lossy(&staged_other.stdout).trim().is_empty() {
+                bail!("refusing to commit: unrelated staged files exist outside .seeds");
+            }
             let add_out = std::process::Command::new("git")
                 .args(["add", ".seeds"])
                 .current_dir(&root)
@@ -981,19 +979,6 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     "committed": false,
                     "message": "nothing to commit"
                 }));
-            }
-            let staged_other = std::process::Command::new("git")
-                .args(["diff", "--cached", "--name-only", "--", ":!.seeds"])
-                .current_dir(&root)
-                .output()?;
-            if !staged_other.status.success() {
-                bail!(
-                    "git diff --cached failed: {}",
-                    String::from_utf8_lossy(&staged_other.stderr).trim()
-                );
-            }
-            if !String::from_utf8_lossy(&staged_other.stdout).trim().is_empty() {
-                bail!("refusing to commit: unrelated staged files exist outside .seeds");
             }
             let commit_out = std::process::Command::new("git")
                 .args(["commit", "-m", "chore(seeds): sync issues", "--", ".seeds"])
@@ -1062,7 +1047,23 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             if !verify.status.success() {
                 bail!("invalid git ref: {git_ref}");
             }
-            let show_spec = format!("{git_ref}:.seeds/issues.jsonl");
+            let toplevel_out = std::process::Command::new("git")
+                .args(["rev-parse", "--show-toplevel"])
+                .current_dir(&root)
+                .output()?;
+            if !toplevel_out.status.success() {
+                bail!(
+                    "git rev-parse --show-toplevel failed: {}",
+                    String::from_utf8_lossy(&toplevel_out.stderr).trim()
+                );
+            }
+            let toplevel = fs::canonicalize(String::from_utf8_lossy(&toplevel_out.stdout).trim())?;
+            let data_abs = fs::canonicalize(&root)?.join(DATA);
+            let rel_data = data_abs
+                .strip_prefix(&toplevel)
+                .unwrap_or_else(|_| std::path::Path::new(DATA));
+            let rel_spec = rel_data.to_string_lossy().replace('\\', "/");
+            let show_spec = format!("{git_ref}:{rel_spec}");
             let show_out = std::process::Command::new("git")
                 .args(["show", &show_spec])
                 .current_dir(&root)
@@ -1074,7 +1075,14 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     .map(serde_json::from_str)
                     .collect::<std::result::Result<Vec<Issue>, _>>()?
             } else {
-                Vec::new()
+                let stderr = String::from_utf8_lossy(&show_out.stderr);
+                if stderr.contains("does not exist in")
+                    || stderr.contains("exists on disk, but not in")
+                {
+                    Vec::new()
+                } else {
+                    bail!("git show {show_spec} failed: {}", stderr.trim());
+                }
             };
             let current_issues = load(&root)?;
             let diff = compute_diff(&baseline_issues, &current_issues)?;
