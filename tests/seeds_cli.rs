@@ -721,3 +721,153 @@ fn nested_subdir_create_and_list() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["title"], "Nested issue");
 }
+
+#[test]
+fn diff_from_subdirectory_rooted_store() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let sub = sandbox.0.join("packages/app");
+    fs::create_dir_all(&sub).unwrap();
+
+    assert!(Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["init"])
+        .current_dir(&sub)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["create", "--title", "Initial issue"])
+        .current_dir(&sub)
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-m", "initial"])
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["create", "--title", "Added issue"])
+        .current_dir(&sub)
+        .status()
+        .unwrap()
+        .success());
+
+    let diff_out = Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["--format", "json", "diff"])
+        .current_dir(&sub)
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "diff failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff_json["data"]["added"].as_array().unwrap().len(), 1);
+    assert_eq!(diff_json["data"]["removed"].as_array().unwrap().len(), 0);
+    assert_eq!(diff_json["data"]["changed"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn sync_bail_does_not_leave_seeds_staged() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(sandbox.seeds(&["init"]).status.success());
+    assert!(sandbox.seeds(&["sync"]).status.success());
+
+    fs::write(sandbox.0.join("unrelated.txt"), "hello\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "unrelated.txt"])
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap()
+        .success());
+    assert!(sandbox
+        .seeds(&["create", "--title", "Unstaged seeds issue"])
+        .status
+        .success());
+
+    let sync_out = sandbox.seeds(&["--format", "json", "sync"]);
+    assert!(!sync_out.status.success());
+
+    let staged = Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    let staged_str = String::from_utf8_lossy(&staged.stdout);
+    assert!(staged_str.lines().any(|l| l == "unrelated.txt"));
+    assert!(
+        !staged_str.lines().any(|l| l.starts_with(".seeds/")),
+        "sync should not leave .seeds files staged on bail: {staged_str}"
+    );
+}
+
+#[test]
+fn piped_stdout_usage_error_without_robot_or_format() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.seeds(&["update", "--type", "invalid", "sd-1"]);
+    assert!(!out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], false);
+
+    let quiet_out = sandbox.seeds(&["--quiet", "update", "--type", "invalid", "sd-1"]);
+    assert!(!quiet_out.status.success());
+    assert!(
+        quiet_out.stdout.is_empty(),
+        "expected empty stdout with --quiet, got: {}",
+        String::from_utf8_lossy(&quiet_out.stdout)
+    );
+}
+
+#[test]
+fn graph_dot_quiet_and_update_invalid_type() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "Graph issue"]);
+    assert!(created.status.success());
+    let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created_json["data"]["id"].as_str().unwrap();
+
+    let dot_quiet = sandbox.seeds(&["graph", "--dot", "--quiet"]);
+    assert!(dot_quiet.status.success());
+    assert!(
+        dot_quiet.stdout.is_empty(),
+        "expected empty stdout for graph --dot --quiet"
+    );
+
+    let invalid_update = sandbox.seeds(&["update", "--type", "invalid", id]);
+    assert!(!invalid_update.status.success());
+}
