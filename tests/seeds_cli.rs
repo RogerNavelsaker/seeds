@@ -871,3 +871,158 @@ fn graph_dot_quiet_and_update_invalid_type() {
     let invalid_update = sandbox.seeds(&["update", "--type", "invalid", id]);
     assert!(!invalid_update.status.success());
 }
+
+#[test]
+fn merge_driver_handles_clean_merge_and_conflicts() {
+    let sandbox = Sandbox::new();
+    let base = sandbox.0.join("base.jsonl");
+    let ours = sandbox.0.join("ours.jsonl");
+    let theirs = sandbox.0.join("theirs.jsonl");
+
+    // Clean 3-way merge: ours adds sd-3, theirs edits sd-1, theirs deletes sd-2
+    fs::write(
+        &base,
+        concat!(
+            r#"{"id":"sd-1","title":"One","status":"open"}"#,
+            "\n",
+            r#"{"id":"sd-2","title":"Two","status":"open"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &ours,
+        concat!(
+            r#"{"id":"sd-1","title":"One","status":"open"}"#,
+            "\n",
+            r#"{"id":"sd-2","title":"Two","status":"open"}"#,
+            "\n",
+            r#"{"id":"sd-3","title":"Three","status":"open"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &theirs,
+        concat!(
+            r#"{"id":"sd-1","title":"One updated","status":"open"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let clean = sandbox.seeds(&[
+        "merge-driver",
+        base.to_str().unwrap(),
+        ours.to_str().unwrap(),
+        theirs.to_str().unwrap(),
+        ".seeds/issues.jsonl",
+    ]);
+    assert!(
+        clean.status.success(),
+        "expected clean merge to exit 0, stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("One updated"));
+    assert!(merged.contains("sd-3"));
+    assert!(!merged.contains("sd-2"));
+
+    // Conflict: both ours and theirs edit sd-1 differently
+    fs::write(&base, r#"{"id":"sd-1","title":"Base","status":"open"}"#.to_owned() + "\n").unwrap();
+    fs::write(&ours, r#"{"id":"sd-1","title":"Ours","status":"open"}"#.to_owned() + "\n").unwrap();
+    fs::write(&theirs, r#"{"id":"sd-1","title":"Theirs","status":"open"}"#.to_owned() + "\n")
+        .unwrap();
+
+    let conflict = sandbox.seeds(&[
+        "merge-driver",
+        base.to_str().unwrap(),
+        ours.to_str().unwrap(),
+        theirs.to_str().unwrap(),
+    ]);
+    assert_eq!(conflict.status.code(), Some(4));
+}
+
+#[test]
+fn init_configures_gitattributes_and_git_merge_driver() {
+    let sandbox = Sandbox::new();
+    let git_init = Command::new("git")
+        .args(["init"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    fs::write(
+        sandbox.0.join(".gitattributes"),
+        ".seeds/issues.jsonl merge=union\n.seeds/custom.jsonl merge=custom\n",
+    )
+    .unwrap();
+
+    let init = sandbox.seeds(&["init"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let gitattributes = fs::read_to_string(sandbox.0.join(".gitattributes")).unwrap();
+    assert!(gitattributes.contains(".seeds/issues.jsonl merge=seeds-jsonl"));
+    assert!(!gitattributes.contains("merge=union"));
+    assert!(gitattributes.contains(".seeds/custom.jsonl merge=custom"));
+
+    let driver = Command::new("git")
+        .args(["config", "--get", "merge.seeds-jsonl.driver"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(driver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&driver.stdout).trim(),
+        "seeds merge-driver %O %A %B %P"
+    );
+
+    let name = Command::new("git")
+        .args(["config", "--get", "merge.seeds-jsonl.name"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(name.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&name.stdout).trim(),
+        "seeds JSONL 3-way merge by row id"
+    );
+}
+
+#[test]
+fn doctor_reports_merge_strategy_status() {
+    let sandbox = Sandbox::new();
+    let git_init = Command::new("git")
+        .args(["init"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    assert!(sandbox.seeds(&["init"]).status.success());
+
+    let ok_out = sandbox.seeds(&["--format", "json", "doctor"]);
+    assert!(ok_out.status.success());
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["data"]["mergeStrategy"]["status"], "ok");
+    assert_eq!(ok_json["data"]["mergeStrategy"]["attribute"], "seeds-jsonl");
+    assert_eq!(
+        ok_json["data"]["mergeStrategy"]["driver"],
+        "seeds merge-driver %O %A %B %P"
+    );
+
+    fs::write(
+        sandbox.0.join(".gitattributes"),
+        ".seeds/issues.jsonl merge=union\n",
+    )
+    .unwrap();
+    let union_out = sandbox.seeds(&["--format", "json", "doctor"]);
+    assert!(union_out.status.success());
+    let union_json: serde_json::Value = serde_json::from_slice(&union_out.stdout).unwrap();
+    assert_eq!(union_json["data"]["mergeStrategy"]["status"], "merge=union");
+}
