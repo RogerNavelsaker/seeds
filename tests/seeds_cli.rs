@@ -65,7 +65,7 @@ fn binary_name_and_supported_completions_are_exposed() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: seeds"));
 
-    for shell in ["bash", "zsh", "fish", "nushell", "powershell"] {
+    for shell in ["bash", "zsh", "fish", "nushell", "power-shell"] {
         let output = sandbox.seeds(&["completions", shell]);
         assert!(
             output.status.success(),

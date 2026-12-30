@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
+    capabilities,
     completions::{self, CompletionShell},
     index, jsonl,
     lock::{FileLock, LockMode},
@@ -137,17 +138,9 @@ enum Command {
     },
     Completions {
         #[arg(value_enum)]
-        shell: Shell,
+        shell: CompletionShell,
     },
-}
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Shell {
-    Bash,
-    Zsh,
-    Fish,
-    Nushell,
-    #[value(name = "powershell")]
-    Pwsh,
+    Capabilities,
 }
 #[derive(Subcommand)]
 enum DepCommand {
@@ -255,7 +248,7 @@ fn cli_command() -> clap::Command {
         .mut_arg("quiet", |arg| arg.global(true))
 }
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
     let cli = Cli::from_arg_matches(&cli_command().get_matches())?;
     let output_mode = cli.output.resolve();
     let dot = matches!(&cli.command, Command::Graph { dot: true, .. });
@@ -271,18 +264,17 @@ async fn main() -> Result<()> {
         _ => "Issues",
     };
     if let Command::Completions { shell } = &cli.command {
-        let shell = match *shell {
-            Shell::Bash => CompletionShell::Bash,
-            Shell::Zsh => CompletionShell::Zsh,
-            Shell::Fish => CompletionShell::Fish,
-            Shell::Nushell => CompletionShell::Nushell,
-            Shell::Pwsh => CompletionShell::PowerShell,
-        };
         let mut command = cli_command();
         let mut output = Vec::new();
-        completions::generate_completions(&mut command, shell, &mut output);
+        completions::generate_completions(&mut command, *shell, &mut output);
         std::io::Write::write_all(&mut std::io::stdout().lock(), &output)?;
-        return Ok(());
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Capabilities = &cli.command {
+        let command = cli_command();
+        let caps = capabilities::from_clap("seeds", &command);
+        println!("{}", capabilities::format_capabilities(&caps, output_mode)?);
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     match run(cli.command).await {
         Ok(data) => {
@@ -296,7 +288,7 @@ async fn main() -> Result<()> {
                     mode => println!("{}", Envelope::success(data).serialize(mode)?),
                 }
             }
-            Ok(())
+            Ok(std::process::ExitCode::SUCCESS)
         }
         Err(e) => {
             if output_mode != OutputMode::Table {
@@ -320,7 +312,7 @@ async fn main() -> Result<()> {
             } else {
                 ExitCode::General
             };
-            std::process::exit(code as i32)
+            Ok(std::process::ExitCode::from(code as u8))
         }
     }
 }
@@ -831,7 +823,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 "schemaVersion": report.schema_version,
             }))
         }
-        Command::Completions { .. } => unreachable!("handled before run"),
+        Command::Completions { .. } | Command::Capabilities => unreachable!("handled before run"),
     }
 }
 const DATA: &str = ".seeds/issues.jsonl";
