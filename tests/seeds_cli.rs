@@ -529,3 +529,118 @@ fn claims_are_exclusive_and_force_can_override_them() {
             .success()
     );
 }
+
+#[test]
+fn batch2_features_work_end_to_end() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.0.as_path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test User"]);
+
+    assert!(sandbox.seeds(&["init"]).status.success());
+
+    let c1 = sandbox.seeds(&[
+        "--format", "json", "create", "--title", "root", "--label", "backend",
+    ]);
+    assert!(c1.status.success());
+    let id1 = serde_json::from_slice::<serde_json::Value>(&c1.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let c2 = sandbox.seeds(&[
+        "--format", "json", "create", "--title", "followup", "--from", &id1, "--label", "frontend",
+    ]);
+    assert!(c2.status.success());
+    let c2_json: serde_json::Value = serde_json::from_slice(&c2.stdout).unwrap();
+    let id2 = c2_json["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c2_json["data"]["discoveredFrom"], id1);
+    assert!(c2_json["data"]["blockedBy"].is_null());
+
+    let c3 = sandbox.seeds(&["--format", "json", "create", "--title", "unlabeled task"]);
+    assert!(c3.status.success());
+    let id3 = serde_json::from_slice::<serde_json::Value>(&c3.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // list --unlabeled and --label-any
+    let unlabeled = sandbox.seeds(&["--format", "json", "list", "--unlabeled"]);
+    let unlabeled_json: serde_json::Value = serde_json::from_slice(&unlabeled.stdout).unwrap();
+    assert_eq!(unlabeled_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(unlabeled_json["data"][0]["id"], id3);
+
+    let any_lbl = sandbox.seeds(&["--format", "json", "list", "--label-any", "backend,frontend"]);
+    let any_lbl_json: serde_json::Value = serde_json::from_slice(&any_lbl.stdout).unwrap();
+    assert_eq!(any_lbl_json["data"].as_array().unwrap().len(), 2);
+
+    // ready --label-any
+    let ready_lbl = sandbox.seeds(&["--format", "json", "ready", "--label-any", "frontend"]);
+    let ready_lbl_json: serde_json::Value = serde_json::from_slice(&ready_lbl.stdout).unwrap();
+    assert_eq!(ready_lbl_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(ready_lbl_json["data"][0]["id"], id2);
+
+    // sync commits .seeds, then second sync is a no-op
+    let sync1 = sandbox.seeds(&["--format", "json", "sync"]);
+    assert!(sync1.status.success());
+    let sync1_json: serde_json::Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    assert_eq!(sync1_json["data"]["committed"], true);
+
+    let sync2 = sandbox.seeds(&["--format", "json", "sync"]);
+    assert!(sync2.status.success());
+    let sync2_json: serde_json::Value = serde_json::from_slice(&sync2.stdout).unwrap();
+    assert_eq!(sync2_json["data"]["committed"], false);
+
+    // block / unblock
+    assert!(sandbox.seeds(&["block", &id2, "--by", &id1]).status.success());
+    assert!(sandbox.seeds(&["block", &id2, "--by", &id3]).status.success());
+    let unblock_ambiguous = sandbox.seeds(&["unblock", &id2]);
+    assert!(!unblock_ambiguous.status.success());
+    assert!(sandbox.seeds(&["unblock", &id2, "--by", &id1]).status.success());
+    assert!(sandbox.seeds(&["unblock", &id2]).status.success());
+
+    // block again for kanban/tracks/diff
+    assert!(sandbox.seeds(&["block", &id2, "--by", &id1]).status.success());
+
+    // prime (Table, Json, Toon)
+    assert!(sandbox.seeds(&["prime"]).status.success());
+    assert!(sandbox.seeds(&["--format", "toon", "prime"]).status.success());
+    let prime = sandbox.seeds(&["--format", "json", "prime"]);
+    let prime_json: serde_json::Value = serde_json::from_slice(&prime.stdout).unwrap();
+    assert_eq!(prime_json["data"]["summary"]["open"], 3);
+    assert_eq!(prime_json["data"]["summary"]["ready"], 2);
+    assert_eq!(prime_json["data"]["summary"]["blocked"], 1);
+
+    // tracks
+    let tracks = sandbox.seeds(&["--format", "json", "tracks"]);
+    assert!(tracks.status.success());
+    let tracks_json: serde_json::Value = serde_json::from_slice(&tracks.stdout).unwrap();
+    assert_eq!(tracks_json["data"]["totalTracks"], 2);
+
+    // kanban
+    let kanban = sandbox.seeds(&["--format", "json", "kanban"]);
+    assert!(kanban.status.success());
+    let kanban_json: serde_json::Value = serde_json::from_slice(&kanban.stdout).unwrap();
+    assert_eq!(kanban_json["data"]["open"].as_array().unwrap().len(), 2);
+    assert_eq!(kanban_json["data"]["blocked"].as_array().unwrap().len(), 1);
+
+    // diff against HEAD
+    let diff = sandbox.seeds(&["--format", "json", "diff"]);
+    assert!(diff.status.success());
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert!(!diff_json["data"]["changed"].as_array().unwrap().is_empty());
+}
