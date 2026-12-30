@@ -283,7 +283,30 @@ fn cli_command() -> clap::Command {
 }
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode> {
-    let cli = Cli::from_arg_matches(&cli_command().get_matches())?;
+    let matches = match cli_command().try_get_matches() {
+        Ok(m) => m,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                err.print()?;
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            let mode = detect_machine_mode();
+            if mode != OutputMode::Table {
+                rhizome::output::emit_failure(
+                    mode,
+                    rhizome::output::ErrorCode::Usage,
+                    &err.to_string(),
+                    false,
+                )?;
+                return Ok(std::process::ExitCode::from(ExitCode::Usage as u8));
+            }
+            err.exit();
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches)?;
     let output_mode = cli.output.resolve();
     let dot = matches!(&cli.command, Command::Graph { dot: true, .. });
     let quiet = cli.output.quiet;
@@ -310,9 +333,11 @@ async fn main() -> Result<std::process::ExitCode> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let Command::Capabilities = &cli.command {
-        let command = cli_command();
-        let caps = capabilities::from_clap("seeds", &command);
-        println!("{}", capabilities::format_capabilities(&caps, output_mode)?);
+        if !quiet {
+            let command = cli_command();
+            let caps = capabilities::from_clap("seeds", &command);
+            println!("{}", capabilities::format_capabilities(&caps, output_mode)?);
+        }
         return Ok(std::process::ExitCode::SUCCESS);
     }
     match run(cli.command).await {
@@ -330,12 +355,15 @@ async fn main() -> Result<std::process::ExitCode> {
             Ok(std::process::ExitCode::SUCCESS)
         }
         Err(e) => {
+            let (code, err_code) = if e.is::<ClaimConflict>() {
+                (ExitCode::Conflict, rhizome::output::ErrorCode::Conflict)
+            } else if e.is::<IssueNotFound>() {
+                (ExitCode::NotFound, rhizome::output::ErrorCode::NotFound)
+            } else {
+                (ExitCode::General, rhizome::output::ErrorCode::General)
+            };
             if output_mode != OutputMode::Table {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure("error", format!("{e:#}"))
-                        .serialize(output_mode)?
-                );
+                rhizome::output::emit_failure(output_mode, err_code, &format!("{e:#}"), quiet)?;
             } else {
                 eprintln!(
                     "{}",
@@ -346,24 +374,44 @@ async fn main() -> Result<std::process::ExitCode> {
                     )
                 );
             }
-            let code = if e.is::<ClaimConflict>() {
-                ExitCode::Conflict
-            } else {
-                ExitCode::General
-            };
             Ok(std::process::ExitCode::from(code as u8))
         }
     }
 }
+
+fn detect_machine_mode() -> OutputMode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--robot") {
+        return OutputMode::Json;
+    }
+    for pair in args.windows(2) {
+        if pair[0] == "--format" {
+            match pair[1].as_str() {
+                "json" => return OutputMode::Json,
+                "toon" => return OutputMode::Toon,
+                _ => {}
+            }
+        }
+    }
+    for arg in &args {
+        if let Some(val) = arg.strip_prefix("--format=") {
+            match val {
+                "json" => return OutputMode::Json,
+                "toon" => return OutputMode::Toon,
+                _ => {}
+            }
+        }
+    }
+    OutputMode::Table
+}
 async fn run(cmd: Command) -> Result<serde_json::Value> {
     let root = store_root()?;
-    let _cwd = std::env::current_dir()?;
-    std::env::set_current_dir(&root)?;
     match cmd {
         Command::Init => {
-            fs::create_dir_all(".seeds")?;
-            let ignore = Path::new(".seeds/.gitignore");
-            let mut existing = fs::read_to_string(ignore).unwrap_or_default();
+            let seeds_dir = root.join(".seeds");
+            fs::create_dir_all(&seeds_dir)?;
+            let ignore = seeds_dir.join(".gitignore");
+            let mut existing = fs::read_to_string(&ignore).unwrap_or_default();
             for pattern in ["lock", "*.lock", "index.db*"] {
                 if !existing.lines().any(|line| line.trim() == pattern) {
                     if !existing.is_empty() && !existing.ends_with('\n') {
@@ -373,22 +421,32 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     existing.push('\n');
                 }
             }
-            fs::write(ignore, existing)?;
-            if !Path::new(".seeds/config.yaml").exists() {
-                let project = std::env::current_dir()?
+            jsonl::atomic_write(&ignore, existing.as_bytes())?;
+            let config_path = seeds_dir.join("config.yaml");
+            if !config_path.exists() {
+                let raw_project = root
                     .file_name()
                     .and_then(|v| v.to_str())
-                    .unwrap_or("seeds")
-                    .to_owned();
-                fs::write(
-                    ".seeds/config.yaml",
-                    serde_yaml::to_string(&Config { project })?,
+                    .unwrap_or("seeds");
+                let project: String = raw_project
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let project = if project.is_empty() {
+                    "seeds".to_owned()
+                } else {
+                    project
+                };
+                jsonl::atomic_write(
+                    &config_path,
+                    serde_yaml::to_string(&Config { project })?.as_bytes(),
                 )?;
             }
-            if !Path::new(DATA).exists() {
-                jsonl::atomic_write(DATA, b"")?;
+            let data_path = root.join(DATA);
+            if !data_path.exists() {
+                jsonl::atomic_write(&data_path, b"")?;
             }
-            refresh().await?;
+            refresh(&root).await?;
             Ok(serde_json::json!({"initialized":true,"path":DATA}))
         }
         Command::Create {
@@ -400,8 +458,8 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             assignee,
             from,
         } => {
-            mutate(|issues| {
-                let id = next_id(issues)?;
+            mutate(&root, |issues| {
+                let id = next_id(&root, issues)?;
                 let now = chrono_like_now();
                 let issue = Issue {
                     id: id.clone(),
@@ -439,7 +497,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             limit,
             sort,
         } => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             let mut out: Vec<_> = issues
                 .iter()
                 .filter(|i| status.map_or(all || i.status != Status::Closed, |s| i.status == s))
@@ -472,7 +530,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             Ok(serde_json::to_value(out)?)
         }
         Command::Show { id } => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             Ok(serde_json::to_value(ensure(&issues, &id)?)?)
         }
         Command::Update {
@@ -491,7 +549,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
         } => {
             let agent =
                 agent.unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "agent".into()));
-            mutate(|v| {
+            mutate(&root, |v| {
                 let i = ensure_mut(v, &id)?;
                 if claim
                     && !force
@@ -537,7 +595,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             .await
         }
         Command::Close { ids, reason } => {
-            mutate(|v| {
+            mutate(&root, |v| {
                 for id in &ids {
                     ensure(v, id)?;
                 }
@@ -563,11 +621,11 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
         Command::Dep {
             command: DepCommand::List { id },
         } => {
-            let v = load_indexed().await?;
+            let v = load_indexed(&root).await?;
             Ok(serde_json::to_value(&ensure(&v, &id)?.dependencies)?)
         }
         Command::Dep { command } => {
-            mutate(|v| {
+            mutate(&root, |v| {
                 match command {
                     DepCommand::List { .. } => unreachable!(),
                     DepCommand::Add { id, blocked_by_id } => {
@@ -582,14 +640,14 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             .await
         }
         Command::Block { id, by } => {
-            mutate(|v| {
+            mutate(&root, |v| {
                 add_dependency(v, &id, &by)?;
                 Ok(serde_json::json!({ "id": id, "blockedBy": by }))
             })
             .await
         }
         Command::Unblock { id, by } => {
-            mutate(|v| {
+            mutate(&root, |v| {
                 let blocker = match by {
                     Some(b) => b,
                     None => {
@@ -612,11 +670,11 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
         Command::Label {
             command: LabelCommand::List { id },
         } => {
-            let v = load_indexed().await?;
+            let v = load_indexed(&root).await?;
             Ok(serde_json::to_value(&ensure(&v, &id)?.labels)?)
         }
         Command::Label { command } => {
-            mutate(|v| {
+            mutate(&root, |v| {
                 match command {
                     LabelCommand::List { .. } => unreachable!(),
                     LabelCommand::Add { id, label } => {
@@ -635,7 +693,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             .await
         }
         Command::Triage { limit } => {
-            let v = load_indexed().await?;
+            let v = load_indexed(&root).await?;
             let open: Vec<_> = v
                 .iter()
                 .filter(|i| i.status != Status::Closed)
@@ -682,7 +740,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             critical_path: show_critical_path,
             bottlenecks,
         } => {
-            let v = load_indexed().await?;
+            let v = load_indexed(&root).await?;
             let v: Vec<_> = v
                 .into_iter()
                 .filter(|i| !open_only || i.status != Status::Closed)
@@ -757,7 +815,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             Ok(serde_json::json!({"nodes":nodes,"edges":edges}))
         }
         Command::Priority | Command::Insights | Command::Slack | Command::FindCycles => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             let metrics = graph_metrics(&issues);
             let cycles = find_cycles(&issues);
             match cmd {
@@ -811,7 +869,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             }
         }
         Command::Ready { .. } | Command::Blocked | Command::Search { .. } | Command::Stats => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             match cmd {
                 Command::Ready { label_any } => Ok(serde_json::to_value(
                     issues
@@ -857,18 +915,19 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             }
         }
         Command::Doctor { fix } => {
+            let seeds_dir = root.join(".seeds");
+            let lock_path = seeds_dir.join("lock");
+            let db_path = seeds_dir.join("index.db");
             if fix {
-                fs::create_dir_all(".seeds")?;
-                let _lock =
-                    FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
-                refresh().await?;
+                fs::create_dir_all(&seeds_dir)?;
+                let _lock = FileLock::acquire(&lock_path, LockMode::Exclusive, Duration::from_secs(5))?;
+                refresh(&root).await?;
             }
             let source = index::Source {
-                path: PathBuf::from(".seeds/index.db.source.jsonl"),
+                path: seeds_dir.join("index.db.source.jsonl"),
             };
-            let report =
-                rhizome::doctor::doctor(".seeds", ".seeds/lock", ".seeds/index.db", &[source], 1)
-                    .await?;
+            let report = rhizome::doctor::doctor(&seeds_dir, &lock_path, &db_path, &[source], 1)
+                .await?;
             Ok(serde_json::json!({
                 "storeRootExists": report.store_root_exists,
                 "lockWritable": report.lock_writable,
@@ -877,7 +936,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             }))
         }
         Command::Prime => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             let open_count = issues.iter().filter(|i| i.status != Status::Closed).count();
             let ready_count = issues.iter().filter(|i| is_ready(i, &issues)).count();
             let blocked_count = issues
@@ -901,7 +960,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 LockMode::Exclusive,
                 Duration::from_secs(5),
             )?;
-            let _issues = load()?;
+            let _issues = load(&root)?;
             let add_out = std::process::Command::new("git")
                 .args(["add", ".seeds"])
                 .current_dir(&root)
@@ -923,8 +982,21 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     "message": "nothing to commit"
                 }));
             }
+            let staged_other = std::process::Command::new("git")
+                .args(["diff", "--cached", "--name-only", "--", ":!.seeds"])
+                .current_dir(&root)
+                .output()?;
+            if !staged_other.status.success() {
+                bail!(
+                    "git diff --cached failed: {}",
+                    String::from_utf8_lossy(&staged_other.stderr).trim()
+                );
+            }
+            if !String::from_utf8_lossy(&staged_other.stdout).trim().is_empty() {
+                bail!("refusing to commit: unrelated staged files exist outside .seeds");
+            }
             let commit_out = std::process::Command::new("git")
-                .args(["commit", "-m", "chore(seeds): sync issues"])
+                .args(["commit", "-m", "chore(seeds): sync issues", "--", ".seeds"])
                 .current_dir(&root)
                 .output()?;
             if !commit_out.status.success() {
@@ -940,7 +1012,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             }))
         }
         Command::Tracks => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             let tracks = compute_tracks(&issues);
             Ok(serde_json::json!({
                 "tracks": tracks,
@@ -948,7 +1020,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             }))
         }
         Command::Kanban { label, assignee } => {
-            let issues = load_indexed().await?;
+            let issues = load_indexed(&root).await?;
             let filtered: Vec<&Issue> = issues
                 .iter()
                 .filter(|i| label.as_ref().is_none_or(|l| i.labels.contains(l)))
@@ -1004,7 +1076,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             } else {
                 Vec::new()
             };
-            let current_issues = load()?;
+            let current_issues = load(&root)?;
             let diff = compute_diff(&baseline_issues, &current_issues)?;
             Ok(serde_json::json!({
                 "ref": git_ref,
@@ -1158,11 +1230,12 @@ const DATA: &str = ".seeds/issues.jsonl";
 fn chrono_like_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
-fn load() -> Result<Vec<Issue>> {
-    if !Path::new(DATA).exists() {
+fn load(root: &Path) -> Result<Vec<Issue>> {
+    let data_path = root.join(DATA);
+    if !data_path.exists() {
         return Ok(vec![]);
     }
-    let mut r = jsonl::open_jsonl(DATA)?;
+    let mut r = jsonl::open_jsonl(&data_path)?;
     let mut v = vec![];
     while let Some(i) = r.read_next::<Issue>()? {
         v.push(i)
@@ -1176,14 +1249,17 @@ fn dedupe(issues: &mut Vec<Issue>) {
     issues.retain(|issue| seen.insert(issue.id.clone()));
     issues.reverse();
 }
-async fn load_indexed() -> Result<Vec<Issue>> {
-    fs::create_dir_all(".seeds")?;
-    let _lock = FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
-    refresh().await?;
-    let path = Path::new(".seeds/index.db");
-    let db = turso::Builder::new_local(path.to_string_lossy().as_ref())
-        .build()
-        .await?;
+async fn load_indexed(root: &Path) -> Result<Vec<Issue>> {
+    let seeds_dir = root.join(".seeds");
+    fs::create_dir_all(&seeds_dir)?;
+    let _lock = FileLock::acquire(
+        seeds_dir.join("lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )?;
+    refresh(root).await?;
+    let path = seeds_dir.join("index.db");
+    let db = index::DbHandle::open(&path).await?;
     let conn = db.connect()?;
     let mut records = conn.query("SELECT content FROM records", ()).await?;
     let mut issues = Vec::new();
@@ -1193,20 +1269,27 @@ async fn load_indexed() -> Result<Vec<Issue>> {
     Ok(issues)
 }
 async fn mutate(
+    root: &Path,
     f: impl FnOnce(&mut Vec<Issue>) -> Result<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    fs::create_dir_all(".seeds")?;
-    let _lock = FileLock::acquire(".seeds/lock", LockMode::Exclusive, Duration::from_secs(5))?;
-    let mut v = load()?;
+    let seeds_dir = root.join(".seeds");
+    fs::create_dir_all(&seeds_dir)?;
+    let _lock = FileLock::acquire(
+        seeds_dir.join("lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )?;
+    let mut v = load(root)?;
     let out = f(&mut v)?;
     dedupe(&mut v);
-    jsonl::atomic_write_jsonl(DATA, &v)?;
-    refresh().await?;
+    jsonl::atomic_write_jsonl(root.join(DATA), &v)?;
+    refresh(root).await?;
     Ok(out)
 }
-async fn refresh() -> Result<()> {
-    fs::create_dir_all(".seeds")?;
-    let rows = load()?
+async fn refresh(root: &Path) -> Result<()> {
+    let seeds_dir = root.join(".seeds");
+    fs::create_dir_all(&seeds_dir)?;
+    let rows = load(root)?
         .iter()
         .map(|issue| {
             Ok(index::SourceRecord {
@@ -1215,20 +1298,18 @@ async fn refresh() -> Result<()> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let source = ".seeds/index.db.source.jsonl";
+    let source = seeds_dir.join("index.db.source.jsonl");
     let mut source_bytes = Vec::new();
     for row in &rows {
         serde_json::to_writer(&mut source_bytes, row)?;
         source_bytes.push(b'\n');
     }
-    if fs::read(source).ok().as_deref() != Some(source_bytes.as_slice()) {
-        jsonl::atomic_write_jsonl(source, &rows)?;
+    if fs::read(&source).ok().as_deref() != Some(source_bytes.as_slice()) {
+        jsonl::atomic_write_jsonl(&source, &rows)?;
     }
     let (db, _) = index::rebuild_if_changed_with_schema_version(
-        ".seeds/index.db",
-        &[index::Source {
-            path: PathBuf::from(source),
-        }],
+        seeds_dir.join("index.db"),
+        &[index::Source { path: source }],
         1,
     )
     .await
@@ -1243,26 +1324,37 @@ fn store_root() -> Result<PathBuf> {
         .map(|store| store.root)
         .unwrap_or(cwd))
 }
+#[derive(Debug)]
+struct IssueNotFound(String);
+
+impl std::fmt::Display for IssueNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "issue not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for IssueNotFound {}
+
 fn ensure<'a>(v: &'a [Issue], id: &str) -> Result<&'a Issue> {
     v.iter()
         .find(|i| i.id == id)
-        .with_context(|| format!("issue not found: {id}"))
+        .ok_or_else(|| anyhow::Error::new(IssueNotFound(id.to_owned())))
 }
 fn ensure_mut<'a>(v: &'a mut [Issue], id: &str) -> Result<&'a mut Issue> {
     v.iter_mut()
         .find(|i| i.id == id)
-        .with_context(|| format!("issue not found: {id}"))
+        .ok_or_else(|| anyhow::Error::new(IssueNotFound(id.to_owned())))
 }
 #[derive(Serialize, Deserialize)]
 struct Config {
     project: String,
 }
-fn next_id(v: &[Issue]) -> Result<String> {
-    let project = if Path::new(".seeds/config.yaml").exists() {
-        serde_yaml::from_str::<Config>(&fs::read_to_string(".seeds/config.yaml")?)?.project
+fn next_id(root: &Path, v: &[Issue]) -> Result<String> {
+    let config_path = root.join(".seeds/config.yaml");
+    let project = if config_path.exists() {
+        serde_yaml::from_str::<Config>(&fs::read_to_string(&config_path)?)?.project
     } else {
-        std::env::current_dir()?
-            .file_name()
+        root.file_name()
             .and_then(|v| v.to_str())
             .unwrap_or("seeds")
             .to_owned()
@@ -1713,7 +1805,7 @@ mod tests {
         assert_eq!(find_cycles(&v), vec![vec!["a", "b"], vec!["a", "c"]]);
     }
     #[test]
-    fn terrarium_metrics_rank_long_dependency_paths() {
+    fn graph_metrics_rank_long_dependency_paths() {
         let mut v = vec![
             issue("sd-1", &[], Status::Open),
             issue("sd-2", &["sd-1"], Status::Open),

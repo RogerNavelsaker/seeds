@@ -644,3 +644,80 @@ fn batch2_features_work_end_to_end() {
     let diff_json: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
     assert!(!diff_json["data"]["changed"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn sync_refuses_unrelated_staged_files() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(sandbox.seeds(&["init"]).status.success());
+    assert!(sandbox.seeds(&["sync"]).status.success());
+
+    // Create and stage an unrelated file, plus modify .seeds via create
+    std::fs::write(sandbox.0.join("unrelated.txt"), "hello\n").unwrap();
+    let add = std::process::Command::new("git")
+        .args(["add", "unrelated.txt"])
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap();
+    assert!(add.success());
+    assert!(sandbox
+        .seeds(&["create", "--title", "Staged test issue"])
+        .status
+        .success());
+
+    let sync_out = sandbox.seeds(&["--format", "json", "sync"]);
+    assert!(
+        !sync_out.status.success(),
+        "sync should fail when unrelated staged files exist"
+    );
+
+    // Verify unrelated.txt is still staged and uncommitted
+    let staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    let staged_str = String::from_utf8_lossy(&staged.stdout);
+    assert!(staged_str.lines().any(|l| l == "unrelated.txt"));
+}
+
+#[test]
+fn nested_subdir_create_and_list() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let nested = sandbox.0.join("a/b/c");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let create_out = std::process::Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["--format", "json", "create", "--title", "Nested issue"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        create_out.status.success(),
+        "create from nested dir failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+
+    let list_out = std::process::Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args(["--format", "json", "list"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let items = list_json["data"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "Nested issue");
+}
