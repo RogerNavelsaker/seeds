@@ -14,4 +14,4 @@ Git-native issue tracker and dependency-graph triage CLI (`seeds`). Issues are s
 - `seeds triage` / `seeds graph [--dot]` / `seeds priority` / `seeds insights` / `seeds slack` / `seeds find-cycles`
 - `seeds doctor [--fix]` / `seeds completions <bash|zsh|fish|nushell|powershell>`
 
-Use `--json`, `--robot`, or `--format toon` for machine envelopes. Piped output defaults to JSON; `graph --dot` emits DOT. `--format human` selects human-readable output, and `--quiet` suppresses successful output.
+Use `--format table|json|toon` or `--robot` for machine envelopes. Piped output defaults to JSON; `graph --dot` emits DOT. `--format table` selects table output, and `--quiet` suppresses successful output.
