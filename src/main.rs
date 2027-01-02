@@ -1576,16 +1576,53 @@ fn plan_id(plans: &[Plan]) -> String {
     }
 }
 
+fn valid_mulch_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn mulch_repo_root(root: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    let store = fs::canonicalize(root).ok()?;
+    if output.status.success() {
+        let repo = fs::canonicalize(String::from_utf8_lossy(&output.stdout).trim()).ok()?;
+        return store.starts_with(&repo).then_some(repo);
+    }
+    Some(store)
+}
+
+fn safe_mulch_path(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let repo = mulch_repo_root(root)?;
+    let mulch = fs::canonicalize(repo.join(".mulch")).ok()?;
+    if !mulch.starts_with(&repo) || !mulch.is_dir() {
+        return None;
+    }
+    let candidate = fs::canonicalize(mulch.join(relative)).ok()?;
+    candidate.starts_with(&mulch).then_some(candidate)
+}
+
 fn infer_plan_domain(root: &Path, seed: &Issue, explicit: Option<&str>) -> Option<String> {
     if let Some(domain) = explicit.filter(|value| !value.is_empty()) {
-        return Some(domain.to_owned());
+        return valid_mulch_domain(domain).then(|| domain.to_owned());
     }
-    let config = fs::read_to_string(root.join(".mulch/mulch.config.yaml")).ok()?;
+    let config_path = safe_mulch_path(root, Path::new("mulch.config.yaml"))?;
+    let config = fs::read_to_string(config_path).ok()?;
     let value: serde_yaml::Value = serde_yaml::from_str(&config).ok()?;
     let domains = value.get("domains")?.as_mapping()?;
     let names: Vec<String> = domains
         .keys()
-        .filter_map(|key| key.as_str().map(str::to_owned))
+        .filter_map(|key| {
+            key.as_str()
+                .filter(|name| valid_mulch_domain(name))
+                .map(str::to_owned)
+        })
         .collect();
     for label in &seed.labels {
         if names.iter().any(|name| name == label) {
@@ -1655,6 +1692,9 @@ fn plan_prior_art(
     section: &str,
     hint: Option<&str>,
 ) -> Vec<serde_json::Value> {
+    if !valid_mulch_domain(domain) {
+        return Vec::new();
+    }
     let types: Vec<&str> = match hint {
         Some(value) => vec![value],
         None => match section {
@@ -1664,9 +1704,20 @@ fn plan_prior_art(
             _ => Vec::new(),
         },
     };
-    let path = root
-        .join(".mulch/expertise")
-        .join(format!("{domain}.jsonl"));
+    let Some(expertise_dir) = safe_mulch_path(root, Path::new("expertise")) else {
+        return Vec::new();
+    };
+    let Some(path) = safe_mulch_path(
+        root,
+        Path::new("expertise")
+            .join(format!("{domain}.jsonl"))
+            .as_path(),
+    ) else {
+        return Vec::new();
+    };
+    if !path.starts_with(expertise_dir) || !path.is_file() {
+        return Vec::new();
+    }
     let Ok(contents) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -1783,6 +1834,9 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
             template,
             domain,
         } => {
+            if let Some(domain) = domain.as_deref().filter(|d| !valid_mulch_domain(d)) {
+                bail!("invalid domain: {domain}");
+            }
             let issues = load(root)?;
             let seed = ensure(&issues, &seed_id)?;
             let plans = read_plans(root)?;
@@ -2356,6 +2410,9 @@ async fn run_plan_mutation(root: &Path, command: PlanCommand) -> Result<serde_js
             record_decision,
             domain,
         } => {
+            if let Some(domain) = domain.as_deref().filter(|d| !valid_mulch_domain(d)) {
+                bail!("invalid domain: {domain}");
+            }
             let parent_title = ensure(&issues, &seed_id)?.title.clone();
             let raw = if plan == Path::new("-") {
                 use std::io::Read;
