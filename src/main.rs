@@ -25,6 +25,8 @@ use std::{
 struct Cli {
     #[command(flatten)]
     output: OutputArgs,
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -186,25 +188,42 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum PlanCommand {
+    Templates,
+    Prompt {
+        seed_id: String,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
+    },
     Create {
         seed_id: String,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, default_value = "feature")]
-        template: String,
+        #[arg(long)]
+        template: Option<String>,
     },
     Adopt {
         plan_id: String,
+        #[arg(required = true)]
         seed_ids: Vec<String>,
         #[arg(long)]
         at: Option<usize>,
+        #[arg(long)]
+        step: Option<usize>,
+        #[arg(long, conflicts_with_all=["after", "at"])]
+        before: Option<String>,
+        #[arg(long, conflicts_with_all=["before", "at"])]
+        after: Option<String>,
     },
     Release {
         plan_id: String,
+        #[arg(required = true)]
         seed_ids: Vec<String>,
     },
     Reorder {
         plan_id: String,
+        #[arg(required = true)]
         seed_ids: Vec<String>,
     },
     Show {
@@ -215,6 +234,10 @@ enum PlanCommand {
         seed: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        outcome: Option<String>,
+        #[arg(long)]
+        template: Option<String>,
     },
     Submit {
         seed_id: String,
@@ -222,6 +245,42 @@ enum PlanCommand {
         plan: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        record_decision: bool,
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    Validate {
+        id: String,
+    },
+    Outcome {
+        id: String,
+        #[arg(long, value_parser=["success", "partial", "failure"])]
+        result: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Review {
+        id: String,
+        #[arg(long)]
+        by: String,
+    },
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, num_args = 2)]
+        section: Option<Vec<String>>,
+        #[arg(long)]
+        step: Option<usize>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_parser=parse_priority)]
+        priority: Option<u8>,
+        #[arg(long="type", value_parser=["task","bug","feature","epic"])]
+        issue_type: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -281,10 +340,16 @@ struct Issue {
     assignee: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "plan_id", default, skip_serializing_if = "Option::is_none")]
     plan_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "plan_step_index",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     plan_step_index: Option<usize>,
+    #[serde(rename = "requires_plan", default, skip_serializing_if = "is_false")]
+    requires_plan: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     close_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,8 +381,16 @@ struct Plan {
     children: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     adopted_children: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed_by: Option<String>,
     created_at: String,
     updated_at: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 fn parse_priority(value: &str) -> std::result::Result<u8, String> {
     let value = value
@@ -332,6 +405,9 @@ fn parse_priority(value: &str) -> std::result::Result<u8, String> {
 }
 fn default_type() -> String {
     "task".into()
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 #[derive(Serialize)]
 struct TriageItem {
@@ -365,8 +441,11 @@ async fn main() -> Result<std::process::ExitCode> {
                 return Ok(std::process::ExitCode::SUCCESS);
             }
             let args: Vec<String> = std::env::args().skip(1).collect();
-            let mode = OutputMode::for_stdout(args.iter().map(String::as_str))
-                .unwrap_or(OutputMode::Table);
+            let mode = if args.iter().any(|a| a == "--json") {
+                OutputMode::Json
+            } else {
+                OutputMode::for_stdout(args.iter().map(String::as_str)).unwrap_or(OutputMode::Table)
+            };
             let quiet = args.iter().any(|a| a == "--quiet" || a == "-q");
             if mode != OutputMode::Table {
                 rhizome::output::emit_failure(
@@ -381,7 +460,11 @@ async fn main() -> Result<std::process::ExitCode> {
         }
     };
     let cli = Cli::from_arg_matches(&matches)?;
-    let output_mode = cli.output.resolve();
+    let output_mode = if cli.json {
+        OutputMode::Json
+    } else {
+        cli.output.resolve()
+    };
     let dot = matches!(&cli.command, Command::Graph { dot: true, .. });
     let quiet = cli.output.quiet;
     let view = match &cli.command {
@@ -395,6 +478,7 @@ async fn main() -> Result<std::process::ExitCode> {
         Command::Prime => "Prime",
         Command::Sync => "Sync",
         Command::Tracks => "Tracks",
+        Command::Plan { .. } => "Plan",
         Command::Kanban { .. } => "Kanban",
         Command::Diff { .. } => "Diff",
         _ => "Issues",
@@ -531,8 +615,8 @@ fn update_gitattributes(root: &Path) -> Result<()> {
     let gitattributes_path = root.join(".gitattributes");
     let existing = fs::read_to_string(&gitattributes_path).unwrap_or_default();
 
-    let mut targets = vec![".seeds/issues.jsonl"];
-    for optional in [".seeds/templates.jsonl", ".seeds/plans.jsonl"] {
+    let mut targets = vec![".seeds/issues.jsonl", ".seeds/plans.jsonl"];
+    for optional in [".seeds/templates.jsonl"] {
         if root.join(optional).exists() {
             targets.push(optional);
         }
@@ -717,7 +801,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             )?;
             let ignore = seeds_dir.join(".gitignore");
             let mut existing = fs::read_to_string(&ignore).unwrap_or_default();
-            for pattern in ["lock", "*.lock", "index.db*"] {
+            for pattern in ["lock", "*.lock", "index.db*", "plan-transaction.json"] {
                 if !existing.lines().any(|line| line.trim() == pattern) {
                     if !existing.is_empty() && !existing.ends_with('\n') {
                         existing.push('\n');
@@ -778,6 +862,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     description,
                     plan_id: None,
                     plan_step_index: None,
+                    requires_plan: false,
                     close_reason: None,
                     discovered_from: from,
                     labels: labels.into_iter().collect(),
@@ -1269,6 +1354,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 LockMode::Exclusive,
                 Duration::from_secs(5),
             )?;
+            recover_plan_transaction(&root)?;
             let _issues = load(&root)?;
             let staged_other = std::process::Command::new("git")
                 .args(["diff", "--cached", "--name-only", "--", ":!.seeds"])
@@ -1443,6 +1529,36 @@ fn write_plans(root: &Path, plans: &[Plan]) -> Result<()> {
     jsonl::atomic_write_jsonl(root.join(".seeds/plans.jsonl"), plans)?;
     Ok(())
 }
+#[derive(Serialize, Deserialize)]
+struct PlanJournal {
+    issues: Vec<Issue>,
+    plans: Vec<Plan>,
+}
+fn recover_plan_transaction(root: &Path) -> Result<()> {
+    let path = root.join(".seeds/plan-transaction.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    let journal: PlanJournal = serde_json::from_slice(&fs::read(&path)?)?;
+    jsonl::atomic_write_jsonl(root.join(DATA), &journal.issues)?;
+    write_plans(root, &journal.plans)?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+async fn persist_plan_transaction(root: &Path, issues: &[Issue], plans: &[Plan]) -> Result<()> {
+    update_gitattributes(root)?;
+    let path = root.join(".seeds/plan-transaction.json");
+    let journal = PlanJournal {
+        issues: issues.to_vec(),
+        plans: plans.to_vec(),
+    };
+    jsonl::atomic_write(&path, &serde_json::to_vec(&journal)?)?;
+    jsonl::atomic_write_jsonl(root.join(DATA), issues)?;
+    write_plans(root, plans)?;
+    fs::remove_file(path)?;
+    refresh(root).await?;
+    Ok(())
+}
 fn resolve_plan(plans: &[Plan], id: &str) -> Result<usize> {
     plans
         .iter()
@@ -1460,26 +1576,464 @@ fn plan_id(plans: &[Plan]) -> String {
     }
 }
 async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value> {
+    if root.join(".seeds/plan-transaction.json").exists()
+        && matches!(
+            &command,
+            PlanCommand::Show { .. }
+                | PlanCommand::List { .. }
+                | PlanCommand::Templates
+                | PlanCommand::Prompt { .. }
+                | PlanCommand::Validate { .. }
+        )
+    {
+        bail!("a plan transaction needs recovery; run a Seeds mutation first")
+    }
+    match command {
+        PlanCommand::Show { id } => {
+            let plans = read_plans(root)?;
+            let plan = &plans[resolve_plan(&plans, &id)?];
+            let issues = load(root)?;
+            let config = fs::read(root.join(".seeds/config.yaml"))
+                .ok()
+                .and_then(|b| serde_yaml::from_slice::<serde_yaml::Value>(&b).ok());
+            let max_depth = config
+                .as_ref()
+                .and_then(|v| v.get("max_plan_depth"))
+                .and_then(serde_yaml::Value::as_u64)
+                .unwrap_or(3) as usize;
+            return Ok(build_plan_tree(
+                plan,
+                &plans,
+                &issues,
+                1,
+                max_depth,
+                &mut HashSet::new(),
+            ));
+        }
+        PlanCommand::List {
+            seed,
+            status,
+            outcome,
+            template,
+        } => {
+            if status
+                .as_ref()
+                .is_some_and(|s| !["draft", "approved", "active", "done"].contains(&s.as_str()))
+            {
+                bail!("invalid plan status filter")
+            }
+            if outcome
+                .as_ref()
+                .is_some_and(|s| !["success", "partial", "failure"].contains(&s.as_str()))
+            {
+                bail!("invalid plan outcome filter")
+            }
+            let plans = read_plans(root)?;
+            return serde_json::to_value(
+                plans
+                    .iter()
+                    .filter(|p| seed.as_ref().is_none_or(|s| &p.seed == s))
+                    .filter(|p| status.as_ref().is_none_or(|s| &p.status == s))
+                    .filter(|p| {
+                        outcome
+                            .as_ref()
+                            .is_none_or(|s| p.outcome.as_ref() == Some(s))
+                    })
+                    .filter(|p| template.as_ref().is_none_or(|s| &p.template == s))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(Into::into);
+        }
+        PlanCommand::Templates => {
+            let templates = load_plan_templates(root)?;
+            let entries:Vec<_>=templates.as_object().into_iter().flat_map(|m|m.iter()).map(|(name,value)|serde_json::json!({"name":name,"description":value["description"]})).collect();
+            return Ok(serde_json::json!({"templates":entries,"count":entries.len()}));
+        }
+        PlanCommand::Prompt {
+            seed_id,
+            template,
+            domain,
+        } => {
+            let issues = load(root)?;
+            let seed = ensure(&issues, &seed_id)?;
+            let plans = read_plans(root)?;
+            let inherited = if template.is_none() {
+                seed.plan_step_index.and_then(|index| {
+                    plans
+                        .iter()
+                        .find(|p| p.children.contains(&seed_id))
+                        .and_then(|p| p.sections["steps"].get(index))
+                        .and_then(|step| step["plan_template"].as_str())
+                        .map(str::to_owned)
+                })
+            } else {
+                None
+            };
+            let name = template.or(inherited).unwrap_or_else(|| {
+                if seed.issue_type == "bug" {
+                    "bug".into()
+                } else {
+                    "feature".into()
+                }
+            });
+            let templates = load_plan_templates(root)?;
+            let t = templates
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("unknown template: {name}"))?;
+            let sections:Vec<_>=t["sections"].as_object().into_iter().flat_map(|m|m.iter()).map(|(n,s)|serde_json::json!({"name":n,"required":s["required"],"kind":s["kind"],"prompt":s["prompt"],"min_length":s.get("min_length"),"min":s.get("min"),"item":s.get("item"),"prior_art":[]})).collect();
+            let request = serde_json::json!({"seed":seed_id,"template":name,"domain":domain.unwrap_or_else(||"general".into()),"instructions":"Fill every section. Reply with JSON containing template and sections.","sections":sections,"validation":{"all_required_present":true,"min_steps":t["sections"]["steps"]["min"],"min_acceptance":1}});
+            return Ok(serde_json::json!({"plan_request":request}));
+        }
+        PlanCommand::Validate { id } => {
+            let plans = read_plans(root)?;
+            let p = &plans[resolve_plan(&plans, &id)?];
+            validate_plan_input(root, &p.template, &p.sections)
+                .map_err(|e| anyhow::anyhow!("plan validation failed: {e}"))?;
+            return Ok(serde_json::json!({"valid":true,"plan_id":p.id}));
+        }
+        other => return run_plan_mutation(root, other).await,
+    }
+}
+fn build_plan_tree(
+    plan: &Plan,
+    plans: &[Plan],
+    issues: &[Issue],
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<String>,
+) -> serde_json::Value {
+    let children:Vec<_>=plan.children.iter().filter_map(|cid|issues.iter().find(|i|&i.id==cid).map(|i|serde_json::json!({"id":i.id,"title":i.title,"status":i.status,"adopted":plan.adopted_children.contains(cid)}))).collect();
+    let mut children_plans = Vec::new();
+    for cid in &plan.children {
+        if let Some(sub) = plans
+            .iter()
+            .filter(|p| &p.seed == cid)
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        {
+            if depth >= max_depth {
+                children_plans.push(serde_json::json!({"plan_id":sub.id,"truncated":true,"hint":format!("depth limit reached; show {} to drill in",sub.id)}));
+            } else if visited.insert(sub.id.clone()) {
+                children_plans.push(build_plan_tree(
+                    sub,
+                    plans,
+                    issues,
+                    depth + 1,
+                    max_depth,
+                    visited,
+                ));
+            }
+        }
+    }
+    serde_json::json!({"plan":plan,"children":children,"children_plans":children_plans})
+}
+fn plan_templates() -> serde_json::Value {
+    serde_json::json!({
+        "feature":{"name":"feature","description":"New capability or significant change.","sections":{"context":{"required":true,"kind":"text","min_length":50,"prompt":"Why does this work need to happen?"},"approach":{"required":true,"kind":"text","prompt":"What approach will be used?"},"alternatives":{"required":false,"kind":"list","item":{"name":{"required":true,"kind":"text"},"rejected_because":{"required":true,"kind":"text"}}},"steps":{"required":true,"kind":"steps","min":2,"prompt":"Decompose into ordered implementation steps."},"risks":{"required":false,"kind":"list","item":"text"},"acceptance":{"required":true,"kind":"list","min":1,"item":"text"}}},
+        "bug":{"name":"bug","description":"Defect fix.","sections":{"context":{"required":true,"kind":"text","prompt":"What is the defect?"},"reproduction":{"required":true,"kind":"text","min_length":50},"root_cause":{"required":true,"kind":"text","min_length":50},"approach":{"required":true,"kind":"text"},"steps":{"required":true,"kind":"steps","min":1},"acceptance":{"required":true,"kind":"list","min":1,"item":"text"}}},
+        "refactor":{"name":"refactor","description":"Structural improvement that preserves behavior.","sections":{"context":{"required":true,"kind":"text"},"behavior_invariant":{"required":true,"kind":"text","min_length":50},"approach":{"required":true,"kind":"text"},"steps":{"required":true,"kind":"steps","min":1},"acceptance":{"required":true,"kind":"list","min":1,"item":"text"}}}
+    })
+}
+fn load_plan_templates(root: &Path) -> Result<serde_json::Value> {
+    let mut templates = plan_templates();
+    let path = root.join(".seeds/config.yaml");
+    if path.exists() {
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path)?)?;
+        if let Some(custom) = yaml
+            .get("plan_templates")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (key, value) in custom {
+                if let Some(key) = key.as_str() {
+                    templates[key] = serde_json::to_value(value)?
+                }
+            }
+        }
+    }
+    Ok(templates)
+}
+fn apply_backref(
+    existing: Option<&str>,
+    plan: &Plan,
+    parent_title: &str,
+    step: Option<usize>,
+) -> String {
+    let a = "<!-- seeds:plan-backref:start -->";
+    let b = "<!-- seeds:plan-backref:end -->";
+    let mut body = format!(
+        "{}\n\nParent seed: {} — {}\nPlan template: {}",
+        step.map(|i| format!("Step {} of plan {}.", i + 1, plan.id))
+            .unwrap_or_else(|| format!("Adopted into plan {}.", plan.id)),
+        plan.seed,
+        parent_title,
+        plan.template
+    );
+    if let Some(v) = plan.sections["approach"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        body.push_str(&format!(
+            "\nPlan approach: {}",
+            v.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect::<String>()
+        ));
+    }
+    body.push_str(&format!(
+        "\n\nRun `sd plan show {}` for the full plan.",
+        plan.id
+    ));
+    let block = format!("{a}\n{body}\n{b}");
+    let old = existing.unwrap_or("");
+    if let (Some(s), Some(e)) = (old.find(a), old.find(b)) {
+        format!("{}{block}{}", &old[..s], &old[e + b.len()..])
+    } else if old.trim().is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{old}")
+    }
+}
+fn strip_backref(existing: Option<String>) -> Option<String> {
+    let s = existing?;
+    let a = "<!-- seeds:plan-backref:start -->";
+    let b = "<!-- seeds:plan-backref:end -->";
+    let (Some(i), Some(j)) = (s.find(a), s.find(b)) else {
+        return Some(s);
+    };
+    let before = s[..i].trim_end();
+    let after = s[j + b.len()..].trim_start();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(after.to_owned()),
+        (false, true) => Some(before.to_owned()),
+        (false, false) => Some(format!("{before}\n\n{after}")),
+    }
+}
+fn validate_plan_object(
+    value: &serde_json::Value,
+    fields: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{path} must be an object"))?;
+    for (key, spec) in fields {
+        if let Some(item) = object.get(key) {
+            validate_plan_section_value(item, spec, &format!("{path}.{key}"))?;
+        } else if spec["required"].as_bool().unwrap_or(false) {
+            bail!("required field missing: {path}.{key}");
+        }
+    }
+    Ok(())
+}
+fn validate_plan_section_value(
+    value: &serde_json::Value,
+    spec: &serde_json::Value,
+    path: &str,
+) -> Result<()> {
+    if let Some(kind) = spec["kind"].as_str() {
+        match kind {
+            "text" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("{path} must be text"))?;
+                let min = spec["min_length"].as_u64().unwrap_or(1) as usize;
+                if text.chars().count() < min {
+                    bail!("{path} is shorter than its minimum");
+                }
+            }
+            "list" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{path} must be an array"))?;
+                let min = spec["min"].as_u64().unwrap_or(0) as usize;
+                if items.len() < min {
+                    bail!("{path} requires at least {min} items");
+                }
+                match spec.get("item") {
+                    Some(serde_json::Value::String(kind)) if kind == "text" => {
+                        if items
+                            .iter()
+                            .any(|item| item.as_str().is_none_or(|s| s.chars().count() < 1))
+                        {
+                            bail!("{path} items must be non-empty text")
+                        }
+                    }
+                    Some(serde_json::Value::Object(fields)) => {
+                        for (index, item) in items.iter().enumerate() {
+                            validate_plan_object(item, fields, &format!("{path}.{index}"))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "steps" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("{path} must be an array"))?;
+                let min = spec["min"].as_u64().unwrap_or(0) as usize;
+                if items.len() < min {
+                    bail!("{path} requires at least {min} steps")
+                }
+            }
+            other => bail!("unsupported section kind in template: {other}"),
+        }
+    } else if let Some(fields) = spec["kind"].as_object() {
+        validate_plan_object(value, fields, path)?;
+    } else {
+        bail!("invalid section schema at {path}")
+    }
+    Ok(())
+}
+fn validate_plan_input(root: &Path, template: &str, sections: &serde_json::Value) -> Result<()> {
+    let templates = load_plan_templates(root)?;
+    let schema = templates
+        .get(template)
+        .and_then(|v| v.get("sections"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("unknown template or invalid schema: {template}"))?;
+    let object = sections
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("plan sections must be an object"))?;
+    for (key, spec) in schema {
+        let required = spec["required"].as_bool().unwrap_or(false);
+        let Some(value) = object.get(key) else {
+            if required {
+                bail!("required section missing: {key}");
+            }
+            continue;
+        };
+        validate_plan_section_value(value, spec, &format!("sections.{key}"))?;
+    }
+    let (steps_key, step_spec) = schema
+        .iter()
+        .find(|(_, v)| v["kind"] == "steps")
+        .ok_or_else(|| anyhow::anyhow!("template has no steps section"))?;
+    let steps = object[steps_key].as_array().unwrap();
+    let min = step_spec["min"].as_u64().unwrap_or(0) as usize;
+    if steps.len() < min {
+        bail!("template {template} requires at least {min} steps")
+    }
+    let mut existing = HashSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        if step.get("title").is_some_and(|v| v.as_str().is_none()) {
+            bail!("step {} title must be text", index + 1);
+        }
+        if step
+            .get("existing_seed")
+            .is_some_and(|v| v.as_str().is_none())
+        {
+            bail!("step {} existing_seed must be text", index + 1);
+        }
+        let title = step["title"].as_str().filter(|v| !v.trim().is_empty());
+        let adopted = step["existing_seed"].as_str().filter(|v| !v.is_empty());
+        if title.is_some() == adopted.is_some() {
+            bail!(
+                "step {} must set exactly one of title or existing_seed",
+                index + 1
+            )
+        }
+        if let Some(id) = adopted {
+            if !existing.insert(id) {
+                bail!("duplicate existing_seed: {id}")
+            }
+        }
+        if adopted.is_some() && step.get("plan_template").is_some() {
+            bail!("existing_seed and plan_template are mutually exclusive")
+        }
+        if let Some(subtemplate) = step.get("plan_template").and_then(|v| v.as_str()) {
+            if !templates.get(subtemplate).is_some() {
+                bail!("unknown nested plan template: {subtemplate}")
+            }
+        }
+        if step
+            .get("plan_template")
+            .is_some_and(|v| v.as_str().is_none())
+        {
+            bail!("plan_template must be a string")
+        }
+        if step.get("type").is_some_and(|v| v.as_str().is_none()) {
+            bail!("step {} type must be text", index + 1);
+        }
+        if let Some(kind) = step.get("type").and_then(|v| v.as_str()) {
+            if !["task", "bug", "feature", "epic"].contains(&kind) {
+                bail!("invalid step type: {kind}")
+            }
+        }
+        if step
+            .get("priority")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n > 4))
+        {
+            bail!("step priority must be 0 through 4")
+        }
+        if let Some(labels) = step.get("labels") {
+            if !labels.is_array()
+                || labels
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                bail!("step labels must be non-empty strings")
+            }
+        }
+        if let Some(blocks) = step.get("blocks") {
+            let mut seen = HashSet::new();
+            for raw in blocks
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("step blocks must be an array"))?
+            {
+                let n = raw
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("blocks entries must be integer step numbers"))?
+                    as usize;
+                if n == 0 || n > steps.len() || n == index + 1 || !seen.insert(n) {
+                    bail!("invalid blocks reference {n} in step {}", index + 1)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+async fn run_plan_mutation(root: &Path, command: PlanCommand) -> Result<serde_json::Value> {
     let _lock = FileLock::acquire(
         root.join(".seeds/lock"),
         LockMode::Exclusive,
         Duration::from_secs(5),
     )?;
+    recover_plan_transaction(root)?;
     let mut issues = load(root)?;
     let mut plans = read_plans(root)?;
     let now = chrono_like_now();
+    let mut decision_request: Option<(String, String, String, String)> = None;
     let data = match command {
         PlanCommand::Create {
             seed_id,
             name,
             template,
         } => {
-            let parent_title = ensure(&issues, &seed_id)?.title.clone();
-            if plans.iter().any(|p| p.seed == seed_id) {
+            let parent = ensure(&issues, &seed_id)?;
+            let parent_title = parent.title.clone();
+            if parent.plan_id.is_some() || plans.iter().any(|p| p.seed == seed_id) {
                 bail!("plan already exists for seed {seed_id}")
             }
+            let template = template.unwrap_or_else(|| {
+                if parent.issue_type == "bug" {
+                    "bug".into()
+                } else {
+                    "feature".into()
+                }
+            });
+            if !load_plan_templates(root)?.get(&template).is_some() {
+                bail!("unknown template: {template}")
+            }
+            ensure_mut(&mut issues, &seed_id)?.plan_id = Some(plan_id(&plans));
+            ensure_mut(&mut issues, &seed_id)?.requires_plan = false;
+            let pid = ensure(&issues, &seed_id)?.plan_id.clone().unwrap();
             let p = Plan {
-                id: plan_id(&plans),
+                id: pid.clone(),
                 seed: seed_id,
                 template,
                 name: name.or(Some(parent_title)),
@@ -1488,8 +2042,12 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
                 sections: serde_json::json!({"steps":[]}),
                 children: vec![],
                 adopted_children: vec![],
+                outcome: None,
+                outcome_note: None,
+                reviewed_by: None,
+                extra: BTreeMap::new(),
                 created_at: now.clone(),
-                updated_at: now,
+                updated_at: now.clone(),
             };
             plans.push(p.clone());
             serde_json::to_value(p)?
@@ -1498,15 +2056,50 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
             plan_id,
             seed_ids,
             at,
+            step,
+            before,
+            after,
         } => {
             let idx = resolve_plan(&plans, &plan_id)?;
+            if seed_ids.is_empty()
+                || seed_ids.iter().collect::<HashSet<_>>().len() != seed_ids.len()
+            {
+                bail!("adopt requires distinct seed ids")
+            }
             let mut children = plans[idx].children.clone();
-            let pos = at.unwrap_or(children.len() + 1);
+            if let Some(i) = step {
+                if i == 0 || i > plans[idx].sections["steps"].as_array().map_or(0, Vec::len) {
+                    bail!("--step out of range")
+                }
+            }
+            let position_count = usize::from(at.is_some())
+                + usize::from(before.is_some())
+                + usize::from(after.is_some());
+            if position_count > 1 {
+                bail!("--at, --before, and --after are mutually exclusive")
+            }
+            let pos = if let Some(anchor) = before {
+                children
+                    .iter()
+                    .position(|v| v == &anchor)
+                    .ok_or_else(|| anyhow::anyhow!("unknown child anchor: {anchor}"))?
+                    + 1
+            } else if let Some(anchor) = after {
+                children
+                    .iter()
+                    .position(|v| v == &anchor)
+                    .ok_or_else(|| anyhow::anyhow!("unknown child anchor: {anchor}"))?
+                    + 2
+            } else {
+                at.unwrap_or(children.len() + 1)
+            };
             if pos == 0 || pos > children.len() + 1 {
                 bail!("adoption position out of range")
             }
             let mut adopted = plans[idx].adopted_children.clone();
-            for (offset, id) in seed_ids.iter().enumerate() {
+            let parent_title = ensure(&issues, &plans[idx].seed)?.title.clone();
+            let plan_snapshot = plans[idx].clone();
+            for id in &seed_ids {
                 let issue = ensure(&issues, id)?;
                 if issue.status == Status::Closed
                     || id == &plans[idx].seed
@@ -1514,20 +2107,42 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
                 {
                     bail!("seed cannot be adopted: {id}")
                 }
+            }
+            for (offset, id) in seed_ids.iter().enumerate() {
                 children.insert(pos - 1 + offset, id.clone());
                 adopted.push(id.clone());
                 let i = ensure_mut(&mut issues, id)?;
                 i.plan_id = Some(plans[idx].id.clone());
+                i.plan_step_index = step.map(|s| s - 1);
+                i.description = Some(apply_backref(
+                    i.description.as_deref(),
+                    &plan_snapshot,
+                    &parent_title,
+                    step.map(|s| s - 1),
+                ));
+                i.blocks.insert(plans[idx].seed.clone());
                 i.updated_at = now.clone();
+                ensure_mut(&mut issues, &plans[idx].seed)?
+                    .dependencies
+                    .insert(id.clone());
             }
             plans[idx].children = children;
             plans[idx].adopted_children = adopted;
             plans[idx].revision += 1;
             plans[idx].updated_at = now;
+            if has_cycle(&issues) {
+                bail!("adoption would create a dependency cycle")
+            }
             serde_json::to_value(&plans[idx])?
         }
         PlanCommand::Release { plan_id, seed_ids } => {
             let idx = resolve_plan(&plans, &plan_id)?;
+            if seed_ids.is_empty()
+                || seed_ids.iter().collect::<HashSet<_>>().len() != seed_ids.len()
+            {
+                bail!("release requires distinct seed ids")
+            }
+            let plan_children = plans[idx].children.clone();
             for id in &seed_ids {
                 if id == &plans[idx].seed || !plans[idx].children.contains(id) {
                     bail!("seed is not a child of plan: {id}")
@@ -1535,7 +2150,25 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
                 let i = ensure_mut(&mut issues, id)?;
                 i.plan_id = None;
                 i.plan_step_index = None;
+                i.description = strip_backref(i.description.take());
+                i.blocks.remove(&plans[idx].seed);
+                i.dependencies
+                    .retain(|dependency| !plan_children.contains(dependency));
+                i.blocks.retain(|blocked| !plan_children.contains(blocked));
                 i.updated_at = now.clone();
+                ensure_mut(&mut issues, &plans[idx].seed)?
+                    .dependencies
+                    .remove(id);
+            }
+            for other in &plans[idx].children {
+                if seed_ids.contains(other) {
+                    continue;
+                }
+                let issue = ensure_mut(&mut issues, other)?;
+                for released in &seed_ids {
+                    issue.dependencies.remove(released);
+                    issue.blocks.remove(released);
+                }
             }
             plans[idx].children.retain(|id| !seed_ids.contains(id));
             plans[idx]
@@ -1559,38 +2192,94 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
             plans[idx].updated_at = now;
             serde_json::to_value(&plans[idx])?
         }
-        PlanCommand::Show { id } => serde_json::to_value(&plans[resolve_plan(&plans, &id)?])?,
-        PlanCommand::List { seed, status } => serde_json::to_value(
-            plans
-                .iter()
-                .filter(|p| seed.as_ref().is_none_or(|s| &p.seed == s))
-                .filter(|p| status.as_ref().is_none_or(|s| &p.status == s))
-                .collect::<Vec<_>>(),
-        )?,
+        PlanCommand::Show { .. }
+        | PlanCommand::List { .. }
+        | PlanCommand::Templates
+        | PlanCommand::Prompt { .. }
+        | PlanCommand::Validate { .. } => unreachable!(),
         PlanCommand::Submit {
             seed_id,
             plan,
             name,
+            overwrite,
+            record_decision,
+            domain,
         } => {
             let parent_title = ensure(&issues, &seed_id)?.title.clone();
-            let raw = fs::read_to_string(plan)?;
+            let raw = if plan == Path::new("-") {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                fs::read_to_string(plan)?
+            };
             let input: serde_json::Value = serde_json::from_str(&raw)?;
-            let template = input["template"].as_str().unwrap_or("feature").to_owned();
-            let sections = input["sections"]
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("plan sections must be an object"))?;
+            let default_template = if ensure(&issues, &seed_id)?.issue_type == "bug" {
+                "bug"
+            } else {
+                "feature"
+            };
+            let template = input["template"]
+                .as_str()
+                .unwrap_or(default_template)
+                .to_owned();
+            let sections = input["sections"].clone();
+            validate_plan_input(root, &template, &sections)?;
             let steps = sections
+                .as_object()
+                .unwrap()
                 .get("steps")
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| anyhow::anyhow!("plan sections.steps must be an array"))?;
-            let id = plan_id(&plans);
-            let mut children = Vec::new();
+            let existing_idx = plans.iter().position(|p| p.seed == seed_id);
+            if existing_idx.is_some() && !overwrite {
+                bail!("plan already exists; use --overwrite")
+            }
+            let previous = existing_idx.map(|i| plans[i].clone());
+            let id = existing_idx
+                .map(|i| plans[i].id.clone())
+                .unwrap_or_else(|| plan_id(&plans));
+            let mut final_children = Vec::new();
+            let mut adopted_children = Vec::new();
+            let mut step_ids = Vec::new();
+            let mut reused = HashSet::new();
             for (n, step) in steps.iter().enumerate() {
+                if let Some(existing) = step["existing_seed"].as_str() {
+                    let issue = ensure(&issues, existing)?;
+                    if issue.status == Status::Closed
+                        || existing == seed_id
+                        || issue.plan_id.as_ref().is_some_and(|x| x != &id)
+                    {
+                        bail!("invalid existing_seed at step {}: {existing}", n + 1)
+                    }
+                    step_ids.push(existing.to_owned());
+                    final_children.push(existing.to_owned());
+                    adopted_children.push(existing.to_owned());
+                    continue;
+                }
                 let title = step["title"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("step title is required"))?
                     .to_owned();
-                let child_id = format!("sd-{:06x}", getrandom::u32()?);
+                if let Some(old) = &previous {
+                    if let Some(issue) = old
+                        .children
+                        .iter()
+                        .filter(|cid| !reused.contains(*cid))
+                        .filter_map(|cid| issues.iter().find(|i| &i.id == cid))
+                        .find(|issue| issue.title == title)
+                    {
+                        reused.insert(issue.id.clone());
+                        if old.adopted_children.contains(&issue.id) {
+                            adopted_children.push(issue.id.clone())
+                        }
+                        step_ids.push(issue.id.clone());
+                        final_children.push(issue.id.clone());
+                        continue;
+                    }
+                }
+                let child_id = next_id(root, &issues)?;
                 issues.push(Issue {
                     id: child_id.clone(),
                     title,
@@ -1602,42 +2291,304 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
                     closed_at: None,
                     assignee: None,
                     description: None,
-                    plan_id: Some(id.clone()),
+                    plan_id: if step.get("plan_template").is_some() {
+                        None
+                    } else {
+                        Some(id.clone())
+                    },
                     plan_step_index: Some(n),
+                    requires_plan: step.get("plan_template").is_some(),
                     close_reason: None,
                     discovered_from: Some(seed_id.clone()),
-                    labels: BTreeSet::new(),
+                    labels: step["labels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .map(|v| v.trim().to_lowercase())
+                        .filter(|v| !v.is_empty())
+                        .collect(),
                     dependencies: BTreeSet::new(),
                     blocks: BTreeSet::new(),
                     extra: BTreeMap::new(),
                 });
-                children.push(child_id)
+                step_ids.push(child_id.clone());
+                final_children.push(child_id)
             }
+            if let Some(old) = &previous {
+                for child_id in &old.children {
+                    if let Ok(child) = ensure_mut(&mut issues, child_id) {
+                        child.blocks.remove(&seed_id);
+                        for other in &old.children {
+                            if other != child_id {
+                                child.blocks.remove(other);
+                                child.dependencies.remove(other);
+                            }
+                        }
+                    }
+                    if let Ok(parent) = ensure_mut(&mut issues, &seed_id) {
+                        parent.dependencies.remove(child_id);
+                    }
+                }
+            }
+            for (n, step) in steps.iter().enumerate() {
+                let source = &step_ids[n];
+                for value in step["blocks"].as_array().into_iter().flatten() {
+                    let target = value.as_u64().unwrap() as usize;
+                    let target_id = &step_ids[target - 1];
+                    ensure_mut(&mut issues, target_id)?
+                        .dependencies
+                        .insert(source.clone());
+                    ensure_mut(&mut issues, source)?
+                        .blocks
+                        .insert(target_id.clone());
+                }
+            }
+            let plan_key = id.clone();
+            let parent = ensure_mut(&mut issues, &seed_id)?;
+            parent.plan_id = Some(plan_key.clone());
+            parent.requires_plan = false;
+            parent.updated_at = now.clone();
             let p = Plan {
                 id,
                 seed: seed_id.clone(),
                 template,
                 name: name
                     .or_else(|| input["name"].as_str().map(str::to_owned))
-                    .or(Some(parent_title)),
-                status: "approved".into(),
-                revision: 1,
-                sections: serde_json::to_value(sections)?,
-                children,
-                adopted_children: vec![],
-                created_at: now.clone(),
-                updated_at: now,
+                    .or_else(|| previous.as_ref().and_then(|p| p.name.clone()))
+                    .or(Some(parent_title.clone())),
+                status: previous
+                    .as_ref()
+                    .map(|p| p.status.clone())
+                    .unwrap_or_else(|| "approved".into()),
+                revision: previous.as_ref().map_or(1, |p| p.revision + 1),
+                sections: sections.clone(),
+                children: final_children,
+                adopted_children,
+                outcome: previous.as_ref().and_then(|p| p.outcome.clone()),
+                outcome_note: previous.as_ref().and_then(|p| p.outcome_note.clone()),
+                reviewed_by: previous.as_ref().and_then(|p| p.reviewed_by.clone()),
+                extra: previous
+                    .as_ref()
+                    .map(|p| p.extra.clone())
+                    .unwrap_or_default(),
+                created_at: previous
+                    .as_ref()
+                    .map(|p| p.created_at.clone())
+                    .unwrap_or_else(|| now.clone()),
+                updated_at: now.clone(),
             };
-            plans.push(p.clone());
+            if record_decision {
+                decision_request = Some((
+                    domain.unwrap_or_else(|| "general".into()),
+                    p.id.clone(),
+                    parent_title.clone(),
+                    p.sections["approach"].as_str().unwrap_or("").to_owned(),
+                ));
+            }
+            for (n, child_id) in step_ids.iter().enumerate() {
+                let child = ensure_mut(&mut issues, child_id)?;
+                child.plan_id = if steps[n].get("plan_template").is_some() {
+                    None
+                } else {
+                    Some(plan_key.clone())
+                };
+                child.plan_step_index = Some(n);
+                child.requires_plan = steps[n].get("plan_template").is_some();
+                child.description = Some(apply_backref(
+                    child.description.as_deref(),
+                    &p,
+                    &parent_title,
+                    Some(n),
+                ));
+                if let Some(labels) = steps[n]["labels"].as_array() {
+                    for label in labels.iter().filter_map(|v| v.as_str()) {
+                        child.labels.insert(label.trim().to_lowercase());
+                    }
+                }
+                child.blocks.insert(seed_id.clone());
+                child.updated_at = now.clone();
+                ensure_mut(&mut issues, &seed_id)?
+                    .dependencies
+                    .insert(child_id.clone());
+            }
+            for (n, step) in steps.iter().enumerate() {
+                for raw in step["blocks"].as_array().into_iter().flatten() {
+                    let target = raw.as_u64().unwrap() as usize - 1;
+                    let source_id = &step_ids[n];
+                    let target_id = &step_ids[target];
+                    ensure_mut(&mut issues, source_id)?
+                        .blocks
+                        .insert(target_id.clone());
+                    ensure_mut(&mut issues, target_id)?
+                        .dependencies
+                        .insert(source_id.clone());
+                }
+            }
+            if let Some(old) = previous {
+                for child_id in old.children {
+                    if p.children.contains(&child_id) {
+                        continue;
+                    }
+                    let child = ensure_mut(&mut issues, &child_id)?;
+                    child.plan_step_index = None;
+                    child.blocks.remove(&seed_id);
+                    ensure_mut(&mut issues, &seed_id)?
+                        .dependencies
+                        .remove(&child_id);
+                }
+            }
+            if has_cycle(&issues) {
+                bail!("plan dependencies would create a cycle")
+            }
+            if let Some(i) = existing_idx {
+                plans[i] = p.clone()
+            } else {
+                plans.push(p.clone())
+            }
             serde_json::to_value(p)?
         }
+        PlanCommand::Outcome { id, result, note } => {
+            let i = resolve_plan(&plans, &id)?;
+            plans[i].outcome = Some(result);
+            if let Some(note) = note {
+                plans[i].outcome_note = Some(note);
+            }
+            plans[i].updated_at = now;
+            serde_json::to_value(&plans[i])?
+        }
+        PlanCommand::Review { id, by } => {
+            let i = resolve_plan(&plans, &id)?;
+            plans[i].reviewed_by = Some(by);
+            plans[i].updated_at = now;
+            serde_json::to_value(&plans[i])?
+        }
+        PlanCommand::Edit {
+            id,
+            name,
+            section,
+            step,
+            title,
+            priority,
+            issue_type,
+        } => {
+            let i = resolve_plan(&plans, &id)?;
+            if name.is_none() && section.is_none() && step.is_none() {
+                bail!("plan edit requires --name, --section, or --step")
+            }
+            if step.is_none() && (title.is_some() || priority.is_some() || issue_type.is_some()) {
+                bail!("--title, --priority, and --type require --step")
+            }
+            if step.is_some() && title.is_none() && priority.is_none() && issue_type.is_none() {
+                bail!("--step requires --title, --priority, or --type")
+            }
+            let refresh_backrefs = section
+                .as_ref()
+                .is_some_and(|pair| pair.first().is_some_and(|name| name == "approach"));
+            if let Some(v) = name {
+                plans[i].name = Some(v)
+            }
+            if let Some(pair) = section {
+                let template_schema = load_plan_templates(root)?;
+                if template_schema[&plans[i].template]["sections"][&pair[0]]["kind"] != "text" {
+                    bail!("section is not a text section: {}", pair[0])
+                }
+                let sections = plans[i]
+                    .sections
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("sections is not object"))?;
+                if !sections.contains_key(&pair[0]) {
+                    bail!("unknown section: {}", pair[0])
+                }
+                sections.insert(pair[0].clone(), serde_json::Value::String(pair[1].clone()));
+            }
+            if let Some(n) = step {
+                let si = n
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("step must be positive"))?;
+                let cid = plans[i].children.get(si).cloned();
+                let steps = plans[i].sections["steps"]
+                    .as_array_mut()
+                    .ok_or_else(|| anyhow::anyhow!("plan has no steps section"))?;
+                let s = steps
+                    .get_mut(si)
+                    .ok_or_else(|| anyhow::anyhow!("step out of range"))?;
+                if let Some(v) = title {
+                    s["title"] = v.clone().into();
+                    if let Some(cid) = &cid {
+                        ensure_mut(&mut issues, cid)?.title = v;
+                    }
+                }
+                if let Some(v) = priority {
+                    s["priority"] = v.into();
+                    if let Some(cid) = &cid {
+                        ensure_mut(&mut issues, cid)?.priority = v;
+                    }
+                }
+                if let Some(v) = issue_type {
+                    s["type"] = v.clone().into();
+                    if let Some(cid) = &cid {
+                        ensure_mut(&mut issues, cid)?.issue_type = v;
+                    }
+                }
+            }
+            if refresh_backrefs {
+                let snapshot = plans[i].clone();
+                let parent_title = ensure(&issues, &snapshot.seed)?.title.clone();
+                for cid in &snapshot.children {
+                    let child = ensure_mut(&mut issues, cid)?;
+                    child.description = Some(apply_backref(
+                        child.description.as_deref(),
+                        &snapshot,
+                        &parent_title,
+                        child.plan_step_index,
+                    ));
+                }
+            }
+            plans[i].revision += 1;
+            plans[i].updated_at = now;
+            serde_json::to_value(&plans[i])?
+        }
     };
-    if !matches!(data, serde_json::Value::Array(_)) {
-        jsonl::atomic_write_jsonl(root.join(DATA), &issues)?;
-        write_plans(root, &plans)?;
-        refresh(root).await?;
+    persist_plan_transaction(root, &issues, &plans).await?;
+    if let Some((domain, plan_id, title, approach)) = decision_request {
+        record_plan_decision(root, &domain, &plan_id, &title, &approach);
     }
     Ok(data)
+}
+
+fn record_plan_decision(root: &Path, domain: &str, plan_id: &str, title: &str, approach: &str) {
+    let result = std::process::Command::new("ml")
+        .args([
+            "record",
+            domain,
+            "--type",
+            "decision",
+            "--title",
+            title,
+            "--rationale",
+            approach,
+            "--evidence-seeds",
+            plan_id,
+            "--json",
+        ])
+        .current_dir(root)
+        .output();
+    match result {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "warning: ml record failed{}",
+                detail
+                    .lines()
+                    .next()
+                    .map(|line| format!(": {line}"))
+                    .unwrap_or_default()
+            );
+        }
+        Err(error) => eprintln!("warning: ml not available; skipping --record-decision ({error})"),
+    }
 }
 
 fn add_dependency(v: &mut Vec<Issue>, id: &str, blocked_by_id: &str) -> Result<()> {
@@ -1786,6 +2737,9 @@ fn chrono_like_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 fn load(root: &Path) -> Result<Vec<Issue>> {
+    if root.join(".seeds/plan-transaction.json").exists() {
+        bail!("a plan transaction needs recovery; run a Seeds mutation first")
+    }
     let data_path = root.join(DATA);
     if !data_path.exists() {
         return Ok(vec![]);
@@ -1834,6 +2788,7 @@ async fn mutate(
         LockMode::Exclusive,
         Duration::from_secs(5),
     )?;
+    recover_plan_transaction(root)?;
     let mut v = load(root)?;
     let out = f(&mut v)?;
     dedupe(&mut v);
@@ -1937,6 +2892,7 @@ fn next_id(root: &Path, v: &[Issue]) -> Result<String> {
 }
 fn is_ready(i: &Issue, v: &[Issue]) -> bool {
     i.status == Status::Open
+        && (!i.requires_plan || i.plan_id.is_some())
         && i.dependencies.iter().all(|d| {
             v.iter()
                 .find(|x| &x.id == d)
@@ -2327,6 +3283,7 @@ mod tests {
             description: None,
             plan_id: None,
             plan_step_index: None,
+            requires_plan: false,
             close_reason: None,
             discovered_from: None,
             labels: BTreeSet::new(),
