@@ -482,7 +482,7 @@ fn plan_adopt_edit_outcome_review_and_release_keep_links_consistent() {
         "--title",
         "Existing child",
         "--description",
-        "manual note",
+        "<!-- seeds:plan-backref:start -->\nRun `sd plan show legacy-id` for the full plan.\n<!-- seeds:plan-backref:end -->\n\nmanual note",
     ]);
     let extra_json: serde_json::Value = serde_json::from_slice(&extra_out.stdout).unwrap();
     let extra = extra_json["data"]["id"].as_str().unwrap();
@@ -519,6 +519,18 @@ fn plan_adopt_edit_outcome_review_and_release_keep_links_consistent() {
             .as_str()
             .unwrap()
             .contains("seeds:plan-backref:start")
+    );
+    assert!(
+        issue["data"]["description"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Run `seeds plan show {plan_id}` for the full plan."))
+    );
+    assert!(
+        !issue["data"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Run `sd plan show legacy-id` for the full plan.")
     );
     assert!(
         sandbox
