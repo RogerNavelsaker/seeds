@@ -1987,7 +1987,7 @@ fn apply_backref(
         ));
     }
     body.push_str(&format!(
-        "\n\nRun `sd plan show {}` for the full plan.",
+        "\n\nRun `seeds plan show {}` for the full plan.",
         plan.id
     ));
     let block = format!("{a}\n{body}\n{b}");
