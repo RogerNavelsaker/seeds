@@ -218,6 +218,138 @@ fn plan_prompt_and_decision_keep_standalone_behavior_without_mulch_context() {
 }
 
 #[test]
+fn plan_prompt_rejects_invalid_domain_names_before_decision_writes() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "Invalid domain"]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let prompt = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "prompt",
+        id,
+        "--domain",
+        "../outside",
+    ]);
+    assert!(!prompt.status.success());
+    assert!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&prompt.stdout),
+            String::from_utf8_lossy(&prompt.stderr)
+        )
+        .contains("invalid domain: ../outside")
+    );
+
+    let plan_path = sandbox.0.join("plan.json");
+    fs::write(&plan_path, r#"{"template":"feature","sections":{"context":"Enough context for a fixture plan that passes the minimum length requirement.","approach":"Should never persist.","steps":[{"title":"First"},{"title":"Second"}],"acceptance":["Saved"]}}"#).unwrap();
+    let issues_path = sandbox.0.join(".seeds/issues.jsonl");
+    let issues_before = fs::read(&issues_path).unwrap();
+    let result = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        id,
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--record-decision",
+        "--domain",
+        "../outside",
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        )
+        .contains("invalid domain: ../outside")
+    );
+    assert_eq!(fs::read(issues_path).unwrap(), issues_before);
+    assert!(!sandbox.0.join(".seeds/plans.jsonl").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn plan_prior_art_rejects_expertise_symlink_escape() {
+    let sandbox = Sandbox::new();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&sandbox.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let mulch = sandbox.0.join(".mulch");
+    fs::create_dir_all(mulch.join("expertise")).unwrap();
+    fs::write(
+        mulch.join("mulch.config.yaml"),
+        "version: '1'\ndomains:\n  seeds: {}\n",
+    )
+    .unwrap();
+    let outside = sandbox.0.with_extension("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("seeds.jsonl"),
+        r#"{"id":"mx-secret","type":"pattern","content":"Unrelated external fixture secret."}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.join("seeds.jsonl"),
+        mulch.join("expertise/seeds.jsonl"),
+    )
+    .unwrap();
+    let created = sandbox.seeds(&[
+        "--format",
+        "json",
+        "create",
+        "--title",
+        "Contained",
+        "--labels",
+        "seeds",
+    ]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let prompt = sandbox.seeds(&["--format", "json", "plan", "prompt", id]);
+    let prompt: serde_json::Value = serde_json::from_slice(&prompt.stdout).unwrap();
+    assert!(
+        prompt["data"]["plan_request"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|section| section["prior_art"].as_array().unwrap().is_empty())
+    );
+    assert!(
+        !prompt
+            .to_string()
+            .contains("Unrelated external fixture secret")
+    );
+
+    fs::remove_dir_all(&mulch).unwrap();
+    fs::write(
+        outside.join("mulch.config.yaml"),
+        "version: '1'\ndomains:\n  seeds: {}\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, &mulch).unwrap();
+    let prompt = sandbox.seeds(&["--format", "json", "plan", "prompt", id]);
+    let prompt: serde_json::Value = serde_json::from_slice(&prompt.stdout).unwrap();
+    assert!(prompt["data"]["plan_request"]["domain"].is_null());
+    assert!(
+        !prompt
+            .to_string()
+            .contains("Unrelated external fixture secret")
+    );
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
 fn record_decision_uses_native_mulch_flags_after_plan_persistence() {
     let sandbox = Sandbox::new();
     assert!(sandbox.seeds(&["init"]).status.success());
