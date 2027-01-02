@@ -15,3 +15,9 @@ Git-native issue tracker and dependency-graph triage CLI (`seeds`). Issues are s
 - `seeds doctor [--fix]` / `seeds completions <bash|zsh|fish|nushell|powershell>`
 
 Use `--format table|json|toon` or `--robot` for machine envelopes. Piped output defaults to JSON; `graph --dot` emits DOT. `--format table` selects table output, and `--quiet` suppresses successful output.
+
+## Execution plans
+
+`seeds plan submit <parent-id> --plan <file>` validates a template blueprint and creates or adopts ordered child issues. The JSON file has `template`, optional `name`, and a `sections` object; feature plans require `context`, `approach`, at least two `steps`, and `acceptance`. A step has a `title` or an `existing_seed`, with optional `type`, `priority`, `labels`, and 1-based `blocks` step indices. `--overwrite` revises an existing plan and matches existing children by title. `--record-decision [--domain <name>]` best-effort writes the chosen approach through the local `ml record` command after the plan is saved.
+
+Use `seeds plan create <parent-id>` for an adopt-only plan, then `adopt [--at N|--before ID|--after ID]`, `release`, or `reorder` to maintain its child set and exact execution order. `show` and `list` read `.seeds/plans.jsonl`; `templates`, `prompt`, and `validate` use built-in templates plus `plan_templates` in `.seeds/config.yaml`. `edit`, `outcome`, and `review` update plan metadata. Plan writes journal issue and plan JSONL together under the Seeds lock so the next mutation can recover an interrupted write. `tracks` remains the dependency view; plans provide ordered child execution data and do not run workers.

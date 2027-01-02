@@ -16,19 +16,491 @@ fn plan_submit_preserves_explicit_child_order_and_reorder_contract() {
     let id: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
     let parent = id["data"]["id"].as_str().unwrap();
     let plan_path = sandbox.0.join("plan.json");
-    fs::write(&plan_path, r#"{"template":"feature","sections":{"steps":[{"title":"First"},{"title":"Second"}]}}"#).unwrap();
-    let submit = sandbox.seeds(&["--format", "json", "plan", "submit", parent, "--plan", plan_path.to_str().unwrap()]);
-    assert!(submit.status.success(), "{}", String::from_utf8_lossy(&submit.stderr));
+    fs::write(&plan_path, r#"{"template":"feature","sections":{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Use a small implementation with clear ordering.","steps":[{"title":"First"},{"title":"Second","blocks":[1]}],"acceptance":["Both steps are represented"]}}"#).unwrap();
+    let submit = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        parent,
+        "--plan",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        submit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
     let submitted: serde_json::Value = serde_json::from_slice(&submit.stdout).unwrap();
     let plan_id = submitted["data"]["id"].as_str().unwrap();
     let children = submitted["data"]["children"].as_array().unwrap();
     let first = children[0].as_str().unwrap();
     let second = children[1].as_str().unwrap();
-    assert!(sandbox.seeds(&["plan", "reorder", plan_id, second, first]).status.success());
+    let first_issue = sandbox.seeds(&["--format", "json", "show", first]);
+    let first_issue: serde_json::Value = serde_json::from_slice(&first_issue.stdout).unwrap();
+    let second_issue = sandbox.seeds(&["--format", "json", "show", second]);
+    let second_issue: serde_json::Value = serde_json::from_slice(&second_issue.stdout).unwrap();
+    let parent_issue = sandbox.seeds(&["--format", "json", "show", parent]);
+    let parent_issue: serde_json::Value = serde_json::from_slice(&parent_issue.stdout).unwrap();
+    assert!(
+        first_issue["data"]["blockedBy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == second)
+    );
+    assert!(
+        second_issue["data"]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == first)
+    );
+    assert!(
+        second_issue["data"]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == parent)
+    );
+    assert_eq!(
+        parent_issue["data"]["blockedBy"].as_array().unwrap().len(),
+        2
+    );
+    assert!(
+        sandbox
+            .seeds(&["plan", "reorder", plan_id, second, first])
+            .status
+            .success()
+    );
     let shown = sandbox.seeds(&["--format", "json", "plan", "show", plan_id]);
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(shown["data"]["children"][0], second);
-    assert!(!sandbox.seeds(&["plan", "reorder", plan_id, first]).status.success());
+    assert_eq!(shown["data"]["plan"]["children"][0], second);
+    assert!(
+        !sandbox
+            .seeds(&["plan", "reorder", plan_id, first])
+            .status
+            .success()
+    );
+    let issues_path = sandbox.0.join(".seeds/issues.jsonl");
+    let plans_path = sandbox.0.join(".seeds/plans.jsonl");
+    let issues_before = fs::read(&issues_path).unwrap();
+    let plans_before = fs::read(&plans_path).unwrap();
+    let issues_mtime = fs::metadata(&issues_path).unwrap().modified().unwrap();
+    let plans_mtime = fs::metadata(&plans_path).unwrap().modified().unwrap();
+    let index_path = sandbox.0.join(".seeds/index.db");
+    let index_before = fs::metadata(&index_path).unwrap().modified().unwrap();
+    for args in [
+        vec!["plan", "show", plan_id],
+        vec!["plan", "list"],
+        vec!["plan", "templates"],
+        vec!["plan", "prompt", parent],
+        vec!["plan", "validate", plan_id],
+    ] {
+        let output = sandbox.seeds(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(fs::read(&issues_path).unwrap(), issues_before);
+    assert_eq!(fs::read(&plans_path).unwrap(), plans_before);
+    assert_eq!(
+        fs::metadata(&issues_path).unwrap().modified().unwrap(),
+        issues_mtime
+    );
+    assert_eq!(
+        fs::metadata(&plans_path).unwrap().modified().unwrap(),
+        plans_mtime
+    );
+    assert_eq!(
+        fs::metadata(&index_path).unwrap().modified().unwrap(),
+        index_before
+    );
+}
+
+#[test]
+fn plan_journal_recovers_both_jsonl_files_before_next_mutation() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let value: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let parent = value["data"]["id"].as_str().unwrap();
+    let made = sandbox.seeds(&["--format", "json", "plan", "create", parent]);
+    assert!(made.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+    let issues_path = sandbox.0.join(".seeds/issues.jsonl");
+    let plans_path = sandbox.0.join(".seeds/plans.jsonl");
+    let issues: Vec<serde_json::Value> = String::from_utf8(fs::read(&issues_path).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut plans: Vec<serde_json::Value> = String::from_utf8(fs::read(&plans_path).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    plans[0]["legacyPlanField"] = serde_json::json!({"preserve":true});
+    fs::write(
+        sandbox.0.join(".seeds/plan-transaction.json"),
+        serde_json::to_vec(&serde_json::json!({"issues":issues,"plans":plans})).unwrap(),
+    )
+    .unwrap();
+    fs::write(&issues_path, b"").unwrap();
+    fs::write(&plans_path, b"").unwrap();
+    assert!(
+        !sandbox
+            .seeds(&["plan", "show", plan["data"]["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&issues_path).unwrap(), b"");
+    assert_eq!(fs::read(&plans_path).unwrap(), b"");
+    let review = sandbox.seeds(&[
+        "plan",
+        "review",
+        plan["data"]["id"].as_str().unwrap(),
+        "--by",
+        "reviewer",
+    ]);
+    assert!(
+        review.status.success(),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(!sandbox.0.join(".seeds/plan-transaction.json").exists());
+    assert!(String::from_utf8_lossy(&fs::read(&issues_path).unwrap()).contains(parent));
+    assert!(String::from_utf8_lossy(&fs::read(&plans_path).unwrap()).contains("reviewer"));
+    assert!(String::from_utf8_lossy(&fs::read(&plans_path).unwrap()).contains("legacyPlanField"));
+}
+
+#[test]
+fn plan_adopt_edit_outcome_review_and_release_keep_links_consistent() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let parent_out = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let parent_json: serde_json::Value = serde_json::from_slice(&parent_out.stdout).unwrap();
+    let parent = parent_json["data"]["id"].as_str().unwrap();
+    let extra_out = sandbox.seeds(&[
+        "--format",
+        "json",
+        "create",
+        "--title",
+        "Existing child",
+        "--description",
+        "manual note",
+    ]);
+    let extra_json: serde_json::Value = serde_json::from_slice(&extra_out.stdout).unwrap();
+    let extra = extra_json["data"]["id"].as_str().unwrap();
+    let file = sandbox.0.join("plan.json");
+    fs::write(&file,r#"{"template":"feature","sections":{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Initial approach text","steps":[{"title":"One"},{"title":"Two"}],"acceptance":["Works"]}}"#).unwrap();
+    let submitted = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        parent,
+        "--plan",
+        file.to_str().unwrap(),
+    ]);
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let submitted: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let plan_id = submitted["data"]["id"].as_str().unwrap();
+    let second = submitted["data"]["children"][1].as_str().unwrap();
+    let adopt = sandbox.seeds(&["plan", "adopt", plan_id, extra, "--before", second]);
+    assert!(
+        adopt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
+    let issue = sandbox.seeds(&["--format", "json", "show", extra]);
+    let issue: serde_json::Value = serde_json::from_slice(&issue.stdout).unwrap();
+    assert_eq!(issue["data"]["plan_id"], plan_id);
+    assert!(
+        issue["data"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("seeds:plan-backref:start")
+    );
+    assert!(
+        sandbox
+            .seeds(&[
+                "plan",
+                "edit",
+                plan_id,
+                "--name",
+                "Renamed",
+                "--section",
+                "approach",
+                "Updated approach"
+            ])
+            .status
+            .success()
+    );
+    assert!(
+        sandbox
+            .seeds(&[
+                "plan",
+                "outcome",
+                plan_id,
+                "--result",
+                "partial",
+                "--note",
+                "Some work remains"
+            ])
+            .status
+            .success()
+    );
+    assert!(
+        sandbox
+            .seeds(&["plan", "review", parent, "--by", "reviewer"])
+            .status
+            .success()
+    );
+    let release = sandbox.seeds(&["plan", "release", plan_id, extra]);
+    assert!(
+        release.status.success(),
+        "{}",
+        String::from_utf8_lossy(&release.stderr)
+    );
+    let issue = sandbox.seeds(&["--format", "json", "show", extra]);
+    let issue: serde_json::Value = serde_json::from_slice(&issue.stdout).unwrap();
+    assert!(issue["data"].get("plan_id").is_none());
+    assert_eq!(issue["data"]["status"], "open");
+    let plan = sandbox.seeds(&["--format", "json", "plan", "show", plan_id]);
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["data"]["plan"]["name"], "Renamed");
+    assert_eq!(plan["data"]["plan"]["outcome"], "partial");
+    assert_eq!(plan["data"]["plan"]["reviewedBy"], "reviewer");
+    assert_eq!(
+        plan["data"]["plan"]["children"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn malformed_duplicate_plan_input_does_not_change_either_store() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let parent = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let parent: serde_json::Value = serde_json::from_slice(&parent.stdout).unwrap();
+    let child = sandbox.seeds(&[
+        "--format", "json", "create", "--title", "Existing", "--labels", "manual",
+    ]);
+    let child: serde_json::Value = serde_json::from_slice(&child.stdout).unwrap();
+    let p = parent["data"]["id"].as_str().unwrap();
+    let c = child["data"]["id"].as_str().unwrap();
+    let path = sandbox.0.join("bad.json");
+    fs::write(&path,format!(r#"{{"template":"feature","sections":{{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Approach","steps":[{{"existing_seed":"{c}"}},{{"existing_seed":"{c}"}}],"acceptance":["Works"]}}}}"#)).unwrap();
+    let issues = sandbox.0.join(".seeds/issues.jsonl");
+    let plans = sandbox.0.join(".seeds/plans.jsonl");
+    let old_issues = fs::read(&issues).unwrap();
+    let plans_existed = plans.exists();
+    let old_plans = fs::read(&plans).unwrap_or_default();
+    assert!(
+        !sandbox
+            .seeds(&["plan", "submit", p, "--plan", path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&issues).unwrap(), old_issues);
+    assert_eq!(plans.exists(), plans_existed);
+    assert_eq!(fs::read(&plans).unwrap_or_default(), old_plans);
+    fs::write(&path,format!(r#"{{"template":"feature","sections":{{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Adopt existing work without replacing its issue fields.","steps":[{{"existing_seed":"{c}","labels":["Extra"]}},{{"title":"Fresh child"}}],"acceptance":["Works"]}}}}"#)).unwrap();
+    let adopted = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        p,
+        "--plan",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        adopted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adopted.stderr)
+    );
+    let adopted: serde_json::Value = serde_json::from_slice(&adopted.stdout).unwrap();
+    assert_eq!(adopted["data"]["adoptedChildren"][0], c);
+    let issue = sandbox.seeds(&["--format", "json", "show", c]);
+    let issue: serde_json::Value = serde_json::from_slice(&issue.stdout).unwrap();
+    assert_eq!(issue["data"]["title"], "Existing");
+    assert!(
+        issue["data"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label == "manual")
+    );
+    assert!(
+        issue["data"]["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label == "extra")
+    );
+}
+
+#[test]
+fn plan_overwrite_reuses_matching_children_and_preserves_revision_history() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let parent = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let parent: serde_json::Value = serde_json::from_slice(&parent.stdout).unwrap();
+    let pid = parent["data"]["id"].as_str().unwrap();
+    let file = sandbox.0.join("plan.json");
+    let body = |second: &str| {
+        format!(
+            r#"{{"template":"feature","name":"History","sections":{{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Keep the work clear.","steps":[{{"title":"Stable child"}},{{"title":"{second}"}}],"acceptance":["Works"]}}}}"#
+        )
+    };
+    fs::write(&file, body("Old child")).unwrap();
+    let first = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        pid,
+        "--plan",
+        file.to_str().unwrap(),
+    ]);
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let first_id = first["data"]["children"][0].as_str().unwrap();
+    let old_id = first["data"]["children"][1].as_str().unwrap();
+    let created_at = first["data"]["createdAt"].clone();
+    assert!(
+        sandbox
+            .seeds(&["update", first_id, "--status", "in-progress"])
+            .status
+            .success()
+    );
+    fs::write(&file, body("New child")).unwrap();
+    let overwrite = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        pid,
+        "--plan",
+        file.to_str().unwrap(),
+        "--overwrite",
+    ]);
+    assert!(
+        overwrite.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overwrite.stderr)
+    );
+    let next: serde_json::Value = serde_json::from_slice(&overwrite.stdout).unwrap();
+    assert_eq!(next["data"]["revision"], 2);
+    assert_eq!(next["data"]["createdAt"], created_at);
+    assert_eq!(next["data"]["children"][0], first_id);
+    assert_ne!(next["data"]["children"][1], old_id);
+    let old = sandbox.seeds(&["--format", "json", "show", old_id]);
+    let old: serde_json::Value = serde_json::from_slice(&old.stdout).unwrap();
+    assert_eq!(old["data"]["status"], "open");
+    assert!(old["data"].get("planStepIndex").is_none());
+    let preserved = sandbox.seeds(&["--format", "json", "show", first_id]);
+    let preserved: serde_json::Value = serde_json::from_slice(&preserved.stdout).unwrap();
+    assert_eq!(preserved["data"]["status"], "in_progress");
+}
+
+#[test]
+fn nested_plan_template_hides_child_until_subplan_is_created() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let parent = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let parent: serde_json::Value = serde_json::from_slice(&parent.stdout).unwrap();
+    let pid = parent["data"]["id"].as_str().unwrap();
+    let path = sandbox.0.join("plan.json");
+    fs::write(&path,r#"{"template":"feature","sections":{"context":"This feature plan has enough context to pass the expected minimum text length validation.","approach":"Nest the specialized plan.","steps":[{"title":"Nested child","plan_template":"refactor"},{"title":"Normal child"}],"acceptance":["Works"]}}"#).unwrap();
+    let submitted = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        pid,
+        "--plan",
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        submitted.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&submitted.stderr),
+        String::from_utf8_lossy(&submitted.stdout)
+    );
+    let submitted: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let child = submitted["data"]["children"][0].as_str().unwrap();
+    let ready = sandbox.seeds(&["--format", "json", "ready"]);
+    let ready: serde_json::Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert!(
+        !ready["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == child)
+    );
+    let prompt = sandbox.seeds(&["--format", "json", "plan", "prompt", child]);
+    let prompt: serde_json::Value = serde_json::from_slice(&prompt.stdout).unwrap();
+    assert_eq!(prompt["data"]["plan_request"]["template"], "refactor");
+    let nested = sandbox.seeds(&["--format", "json", "plan", "create", child]);
+    assert!(
+        nested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nested.stderr)
+    );
+    let ready = sandbox.seeds(&["--format", "json", "ready"]);
+    let ready: serde_json::Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert!(
+        ready["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == child)
+    );
+}
+
+#[test]
+fn custom_template_nested_fields_validate_before_plan_writes() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let parent = sandbox.seeds(&["--format", "json", "create", "--title", "Parent"]);
+    let parent: serde_json::Value = serde_json::from_slice(&parent.stdout).unwrap();
+    let pid = parent["data"]["id"].as_str().unwrap();
+    fs::write(sandbox.0.join(".seeds/config.yaml"),"project: seeds\nversion: '1'\nplan_templates:\n  custom:\n    name: custom\n    sections:\n      context: { required: true, kind: text }\n      metadata:\n        required: true\n        kind:\n          owner: { required: true, kind: text }\n      steps: { required: true, kind: steps, min: 1 }\n      acceptance: { required: true, kind: list, min: 1, item: text }\n").unwrap();
+    let file = sandbox.0.join("custom.json");
+    fs::write(&file,r#"{"template":"custom","sections":{"context":"Context","metadata":{},"steps":[{"title":"One"}],"acceptance":["Works"]}}"#).unwrap();
+    let issue_path = sandbox.0.join(".seeds/issues.jsonl");
+    let before = fs::read(&issue_path).unwrap();
+    assert!(
+        !sandbox
+            .seeds(&["plan", "submit", pid, "--plan", file.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&issue_path).unwrap(), before);
+    assert!(!sandbox.0.join(".seeds/plans.jsonl").exists());
+    fs::write(&file,r#"{"template":"custom","sections":{"context":"Context","metadata":{"owner":"Rona"},"steps":[{"title":"One"}],"acceptance":["Works"]}}"#).unwrap();
+    let submitted = sandbox.seeds(&[
+        "--format",
+        "json",
+        "plan",
+        "submit",
+        pid,
+        "--plan",
+        file.to_str().unwrap(),
+    ]);
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
 }
 
 impl Sandbox {
