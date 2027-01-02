@@ -1575,6 +1575,135 @@ fn plan_id(plans: &[Plan]) -> String {
         n += 1
     }
 }
+
+fn infer_plan_domain(root: &Path, seed: &Issue, explicit: Option<&str>) -> Option<String> {
+    if let Some(domain) = explicit.filter(|value| !value.is_empty()) {
+        return Some(domain.to_owned());
+    }
+    let config = fs::read_to_string(root.join(".mulch/mulch.config.yaml")).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&config).ok()?;
+    let domains = value.get("domains")?.as_mapping()?;
+    let names: Vec<String> = domains
+        .keys()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect();
+    for label in &seed.labels {
+        if names.iter().any(|name| name == label) {
+            return Some(label.clone());
+        }
+    }
+    let refs = extract_plan_path_refs(seed.description.as_deref().unwrap_or(""));
+    if refs.is_empty() {
+        return None;
+    }
+    let changed = std::process::Command::new("git")
+        .args(["diff", "--name-only", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect::<HashSet<_>>()
+        });
+    let matched: Vec<&str> = changed
+        .as_ref()
+        .filter(|set| !set.is_empty())
+        .map(|set| {
+            refs.iter()
+                .filter(|path| set.contains(*path))
+                .map(String::as_str)
+                .collect()
+        })
+        .filter(|paths: &Vec<&str>| !paths.is_empty())
+        .unwrap_or_else(|| refs.iter().map(String::as_str).collect());
+    for path in matched {
+        for segment in path.split('/') {
+            if names.iter().any(|name| name == segment) {
+                return Some(segment.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_plan_path_refs(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/'
+        });
+        if cleaned.contains('/')
+            && cleaned
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| part.contains('.'))
+        {
+            if !paths.iter().any(|path| path == cleaned) {
+                paths.push(cleaned.to_owned());
+            }
+        }
+    }
+    paths
+}
+
+fn plan_prior_art(
+    root: &Path,
+    domain: &str,
+    section: &str,
+    hint: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let types: Vec<&str> = match hint {
+        Some(value) => vec![value],
+        None => match section {
+            "approach" => vec!["pattern", "decision"],
+            "risks" => vec!["failure"],
+            "acceptance" => vec!["guide"],
+            _ => Vec::new(),
+        },
+    };
+    let path = root
+        .join(".mulch/expertise")
+        .join(format!("{domain}.jsonl"));
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for wanted in types {
+        for line in contents.lines() {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if record["type"].as_str() != Some(wanted) {
+                continue;
+            }
+            let Some(id) = record["id"].as_str() else {
+                continue;
+            };
+            let title = record["name"].as_str();
+            let body = record["description"]
+                .as_str()
+                .or_else(|| record["content"].as_str())
+                .or_else(|| record["rationale"].as_str())
+                .unwrap_or("");
+            let summary = match (title, body.is_empty()) {
+                (Some(title), false) => format!("{title}: {body}"),
+                (Some(title), true) => title.to_owned(),
+                (None, false) => body.to_owned(),
+                (None, true) => continue,
+            };
+            let summary: String = summary.chars().take(240).collect();
+            results.push(serde_json::json!({"id":id,"type":wanted,"summary":summary,"relevance":1.0 - results.len() as f64 * 0.1}));
+            if results.len() == 5 {
+                return results;
+            }
+        }
+    }
+    results
+}
+
 async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value> {
     if root.join(".seeds/plan-transaction.json").exists()
         && matches!(
@@ -1680,8 +1809,30 @@ async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value
             let t = templates
                 .get(&name)
                 .ok_or_else(|| anyhow::anyhow!("unknown template: {name}"))?;
-            let sections:Vec<_>=t["sections"].as_object().into_iter().flat_map(|m|m.iter()).map(|(n,s)|serde_json::json!({"name":n,"required":s["required"],"kind":s["kind"],"prompt":s["prompt"],"min_length":s.get("min_length"),"min":s.get("min"),"item":s.get("item"),"prior_art":[]})).collect();
-            let request = serde_json::json!({"seed":seed_id,"template":name,"domain":domain.unwrap_or_else(||"general".into()),"instructions":"Fill every section. Reply with JSON containing template and sections.","sections":sections,"validation":{"all_required_present":true,"min_steps":t["sections"]["steps"]["min"],"min_acceptance":1}});
+            let inferred_domain = infer_plan_domain(root, seed, domain.as_deref());
+            let sections: Vec<_> = t["sections"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.iter())
+                .map(|(section_name, spec)| {
+                    let source = spec["mulch_source"].as_str();
+                    let prior_art = inferred_domain
+                        .as_deref()
+                        .map(|domain| plan_prior_art(root, domain, section_name, source))
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "name": section_name,
+                        "required": spec["required"],
+                        "kind": spec["kind"],
+                        "prompt": spec["prompt"],
+                        "min_length": spec.get("min_length"),
+                        "min": spec.get("min"),
+                        "item": spec.get("item"),
+                        "prior_art": prior_art,
+                    })
+                })
+                .collect();
+            let request = serde_json::json!({"seed":seed_id,"template":name,"domain":inferred_domain,"instructions":"Fill every section. Reply with JSON containing template and sections. Use relevant prior_art entries to ground decisions.","sections":sections,"validation":{"all_required_present":true,"min_steps":t["sections"]["steps"]["min"],"min_acceptance":1}});
             return Ok(serde_json::json!({"plan_request":request}));
         }
         PlanCommand::Validate { id } => {
@@ -2379,12 +2530,18 @@ async fn run_plan_mutation(root: &Path, command: PlanCommand) -> Result<serde_js
                 updated_at: now.clone(),
             };
             if record_decision {
-                decision_request = Some((
-                    domain.unwrap_or_else(|| "general".into()),
-                    p.id.clone(),
-                    parent_title.clone(),
-                    p.sections["approach"].as_str().unwrap_or("").to_owned(),
-                ));
+                let inferred =
+                    infer_plan_domain(root, ensure(&issues, &seed_id)?, domain.as_deref());
+                if let Some(inferred) = inferred {
+                    decision_request = Some((
+                        inferred,
+                        p.id.clone(),
+                        parent_title.clone(),
+                        p.sections["approach"].as_str().unwrap_or("").to_owned(),
+                    ));
+                } else {
+                    eprintln!("warning: no Mulch domain inferred; skipping --record-decision");
+                }
             }
             for (n, child_id) in step_ids.iter().enumerate() {
                 let child = ensure_mut(&mut issues, child_id)?;
@@ -2551,6 +2708,7 @@ async fn run_plan_mutation(root: &Path, command: PlanCommand) -> Result<serde_js
         }
     };
     persist_plan_transaction(root, &issues, &plans).await?;
+    drop(_lock);
     if let Some((domain, plan_id, title, approach)) = decision_request {
         record_plan_decision(root, &domain, &plan_id, &title, &approach);
     }
@@ -2558,7 +2716,7 @@ async fn run_plan_mutation(root: &Path, command: PlanCommand) -> Result<serde_js
 }
 
 fn record_plan_decision(root: &Path, domain: &str, plan_id: &str, title: &str, approach: &str) {
-    let result = std::process::Command::new("ml")
+    let result = std::process::Command::new("mulch")
         .args([
             "record",
             domain,
@@ -2570,7 +2728,8 @@ fn record_plan_decision(root: &Path, domain: &str, plan_id: &str, title: &str, a
             approach,
             "--evidence-seeds",
             plan_id,
-            "--json",
+            "--format",
+            "json",
         ])
         .current_dir(root)
         .output();
@@ -2579,7 +2738,7 @@ fn record_plan_decision(root: &Path, domain: &str, plan_id: &str, title: &str, a
         Ok(output) => {
             let detail = String::from_utf8_lossy(&output.stderr);
             eprintln!(
-                "warning: ml record failed{}",
+                "warning: mulch record failed{}",
                 detail
                     .lines()
                     .next()
@@ -2587,7 +2746,9 @@ fn record_plan_decision(root: &Path, domain: &str, plan_id: &str, title: &str, a
                     .unwrap_or_default()
             );
         }
-        Err(error) => eprintln!("warning: ml not available; skipping --record-decision ({error})"),
+        Err(error) => {
+            eprintln!("warning: mulch not available; skipping --record-decision ({error})")
+        }
     }
 }
 

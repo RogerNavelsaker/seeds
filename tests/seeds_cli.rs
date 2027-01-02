@@ -121,6 +121,166 @@ fn plan_submit_preserves_explicit_child_order_and_reorder_contract() {
 }
 
 #[test]
+fn plan_prompt_infers_domain_and_fills_bounded_prior_art_without_mutation() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let mulch = sandbox.0.join(".mulch");
+    fs::create_dir_all(mulch.join("expertise")).unwrap();
+    fs::write(
+        mulch.join("mulch.config.yaml"),
+        "version: '1'\ndomains:\n  seeds: {}\n  docs: {}\n",
+    )
+    .unwrap();
+    fs::write(
+        mulch.join("expertise/seeds.jsonl"),
+        (0..7)
+            .map(|n| serde_json::json!({"id":format!("mx-{n}"),"type":"pattern","name":format!("Pattern {n}"),"description":"A useful fixture."}).to_string())
+            .chain(std::iter::once(serde_json::json!({"id":"mx-risk","type":"failure","content":"Avoid this failure."}).to_string()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let created = sandbox.seeds(&[
+        "--format",
+        "json",
+        "create",
+        "--title",
+        "Planning",
+        "--labels",
+        "seeds",
+        "--description",
+        "Touch src/seeds/plan.rs",
+    ]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let issue_path = sandbox.0.join(".seeds/issues.jsonl");
+    let plans_path = sandbox.0.join(".seeds/plans.jsonl");
+    let issue_bytes = fs::read(&issue_path).unwrap();
+    let plan_bytes = fs::read(&plans_path).ok();
+    let prompt = sandbox.seeds(&["--format", "json", "plan", "prompt", id]);
+    assert!(prompt.status.success());
+    let prompt: serde_json::Value = serde_json::from_slice(&prompt.stdout).unwrap();
+    let request = &prompt["data"]["plan_request"];
+    assert_eq!(request["domain"], "seeds");
+    let sections = request["sections"].as_array().unwrap();
+    let approach = sections.iter().find(|s| s["name"] == "approach").unwrap();
+    assert_eq!(approach["prior_art"].as_array().unwrap().len(), 5);
+    assert_eq!(approach["prior_art"][0]["id"], "mx-0");
+    let risks = sections.iter().find(|s| s["name"] == "risks").unwrap();
+    assert_eq!(risks["prior_art"][0]["id"], "mx-risk");
+    let context = sections.iter().find(|s| s["name"] == "context").unwrap();
+    assert_eq!(context["prior_art"].as_array().unwrap().len(), 0);
+    let explicit = sandbox.seeds(&["--format", "json", "plan", "prompt", id, "--domain", "docs"]);
+    let explicit: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(explicit["data"]["plan_request"]["domain"], "docs");
+    assert!(
+        explicit["data"]["plan_request"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|section| section["prior_art"].as_array().unwrap().is_empty())
+    );
+    assert_eq!(fs::read(&issue_path).unwrap(), issue_bytes);
+    assert_eq!(fs::read(&plans_path).ok(), plan_bytes);
+    let path_issue = sandbox.seeds(&[
+        "--format",
+        "json",
+        "create",
+        "--title",
+        "Path inference",
+        "--description",
+        "Implementation touches src/seeds/plan.rs",
+    ]);
+    let path_issue: serde_json::Value = serde_json::from_slice(&path_issue.stdout).unwrap();
+    let path_id = path_issue["data"]["id"].as_str().unwrap();
+    let inferred = sandbox.seeds(&["--format", "json", "plan", "prompt", path_id]);
+    let inferred: serde_json::Value = serde_json::from_slice(&inferred.stdout).unwrap();
+    assert_eq!(inferred["data"]["plan_request"]["domain"], "seeds");
+}
+
+#[test]
+fn plan_prompt_and_decision_keep_standalone_behavior_without_mulch_context() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "No domain"]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let prompt = sandbox.seeds(&["--format", "json", "plan", "prompt", id]);
+    let prompt: serde_json::Value = serde_json::from_slice(&prompt.stdout).unwrap();
+    assert!(prompt["data"]["plan_request"]["domain"].is_null());
+    assert!(
+        prompt["data"]["plan_request"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|section| section["prior_art"].as_array().unwrap().is_empty())
+    );
+}
+
+#[test]
+fn record_decision_uses_native_mulch_flags_after_plan_persistence() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    fs::create_dir_all(sandbox.0.join(".mulch")).unwrap();
+    fs::write(
+        sandbox.0.join(".mulch/mulch.config.yaml"),
+        "version: '1'\ndomains:\n  seeds: {}\n",
+    )
+    .unwrap();
+    let bin = sandbox.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let args_file = sandbox.0.join("mulch-args");
+    let stub = bin.join("mulch");
+    fs::write(&stub, format!("#!/bin/sh\n\"$SEEDS_BIN\" create --title 'Lock probe' >/dev/null 2>&1 || exit 31\nprintf '%s\\n' \"$@\" > '{}'\n", args_file.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let created = sandbox.seeds(&[
+        "--format", "json", "create", "--title", "Decision", "--labels", "seeds",
+    ]);
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let path = sandbox.0.join("plan.json");
+    fs::write(&path, r#"{"template":"feature","sections":{"context":"Enough context for a fixture plan that passes the minimum length requirement.","approach":"Use a native mulch call after saving the plan.","steps":[{"title":"First"},{"title":"Second"}],"acceptance":["Saved"]}}"#).unwrap();
+    let path_arg = path.to_str().unwrap();
+    let seeds_bin = env!("CARGO_BIN_EXE_seeds");
+    let output = Command::new(env!("CARGO_BIN_EXE_seeds"))
+        .args([
+            "--format",
+            "json",
+            "plan",
+            "submit",
+            id,
+            "--plan",
+            path_arg,
+            "--record-decision",
+        ])
+        .current_dir(&sandbox.0)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("SEEDS_BIN", seeds_bin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let args = fs::read_to_string(args_file).unwrap();
+    assert!(args.starts_with("record\nseeds\n--type\ndecision\n"));
+    assert!(args.contains("--evidence-seeds\npl-"));
+    assert!(args.contains("--format\njson\n"));
+    assert!(!args.contains("--json"));
+    let persisted = fs::read_to_string(sandbox.0.join(".seeds/plans.jsonl")).unwrap();
+    assert!(persisted.contains("native mulch call"));
+}
+
+#[test]
 fn plan_journal_recovers_both_jsonl_files_before_next_mutation() {
     let sandbox = Sandbox::new();
     assert!(sandbox.seeds(&["init"]).status.success());
