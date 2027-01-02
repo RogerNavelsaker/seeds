@@ -8,6 +8,29 @@ use std::{
 
 struct Sandbox(PathBuf);
 
+#[test]
+fn plan_submit_preserves_explicit_child_order_and_reorder_contract() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.seeds(&["init"]).status.success());
+    let created = sandbox.seeds(&["--format", "json", "create", "--title", "Planning parent"]);
+    let id: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let parent = id["data"]["id"].as_str().unwrap();
+    let plan_path = sandbox.0.join("plan.json");
+    fs::write(&plan_path, r#"{"template":"feature","sections":{"steps":[{"title":"First"},{"title":"Second"}]}}"#).unwrap();
+    let submit = sandbox.seeds(&["--format", "json", "plan", "submit", parent, "--plan", plan_path.to_str().unwrap()]);
+    assert!(submit.status.success(), "{}", String::from_utf8_lossy(&submit.stderr));
+    let submitted: serde_json::Value = serde_json::from_slice(&submit.stdout).unwrap();
+    let plan_id = submitted["data"]["id"].as_str().unwrap();
+    let children = submitted["data"]["children"].as_array().unwrap();
+    let first = children[0].as_str().unwrap();
+    let second = children[1].as_str().unwrap();
+    assert!(sandbox.seeds(&["plan", "reorder", plan_id, second, first]).status.success());
+    let shown = sandbox.seeds(&["--format", "json", "plan", "show", plan_id]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["data"]["children"][0], second);
+    assert!(!sandbox.seeds(&["plan", "reorder", plan_id, first]).status.success());
+}
+
 impl Sandbox {
     fn new() -> Self {
         let nonce = SystemTime::now()

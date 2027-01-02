@@ -146,6 +146,10 @@ enum Command {
     Prime,
     Sync,
     Tracks,
+    Plan {
+        #[command(subcommand)]
+        command: PlanCommand,
+    },
     Kanban {
         #[arg(long)]
         label: Option<String>,
@@ -179,6 +183,46 @@ enum Command {
         shell: CompletionShell,
     },
     Capabilities,
+}
+#[derive(Subcommand)]
+enum PlanCommand {
+    Create {
+        seed_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "feature")]
+        template: String,
+    },
+    Adopt {
+        plan_id: String,
+        seed_ids: Vec<String>,
+        #[arg(long)]
+        at: Option<usize>,
+    },
+    Release {
+        plan_id: String,
+        seed_ids: Vec<String>,
+    },
+    Reorder {
+        plan_id: String,
+        seed_ids: Vec<String>,
+    },
+    Show {
+        id: String,
+    },
+    List {
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Submit {
+        seed_id: String,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum DepCommand {
@@ -238,6 +282,10 @@ struct Issue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_step_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     close_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovered_from: Option<String>,
@@ -253,6 +301,23 @@ struct Issue {
     blocks: BTreeSet<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Plan {
+    id: String,
+    seed: String,
+    template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    status: String,
+    revision: u64,
+    sections: serde_json::Value,
+    children: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    adopted_children: Vec<String>,
+    created_at: String,
+    updated_at: String,
 }
 fn parse_priority(value: &str) -> std::result::Result<u8, String> {
     let value = value
@@ -450,7 +515,12 @@ fn run_merge_driver(base: &Path, ours: &Path, theirs: &Path) -> Result<()> {
 
 fn is_inside_git_work_tree(root: &Path) -> bool {
     std::process::Command::new("git")
-        .args(["-C", &root.to_string_lossy(), "rev-parse", "--is-inside-work-tree"])
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-parse",
+            "--is-inside-work-tree",
+        ])
         .output()
         .is_ok_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
@@ -480,7 +550,13 @@ fn update_gitattributes(root: &Path) -> Result<()> {
                 if rest.contains(&"merge=union") {
                     let updated_rest: Vec<&str> = rest
                         .into_iter()
-                        .map(|t| if t == "merge=union" { "merge=seeds-jsonl" } else { t })
+                        .map(|t| {
+                            if t == "merge=union" {
+                                "merge=seeds-jsonl"
+                            } else {
+                                t
+                            }
+                        })
                         .collect();
                     lines.push(format!("{first} {}", updated_rest.join(" ")));
                     continue;
@@ -548,7 +624,14 @@ fn check_merge_strategy(root: &Path) -> serde_json::Value {
 
     let attribute = if in_git {
         std::process::Command::new("git")
-            .args(["-C", &root_str, "check-attr", "merge", "--", ".seeds/issues.jsonl"])
+            .args([
+                "-C",
+                &root_str,
+                "check-attr",
+                "merge",
+                "--",
+                ".seeds/issues.jsonl",
+            ])
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -586,7 +669,13 @@ fn check_merge_strategy(root: &Path) -> serde_json::Value {
 
     let driver = if in_git {
         std::process::Command::new("git")
-            .args(["-C", &root_str, "config", "--get", "merge.seeds-jsonl.driver"])
+            .args([
+                "-C",
+                &root_str,
+                "config",
+                "--get",
+                "merge.seeds-jsonl.driver",
+            ])
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -640,10 +729,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             jsonl::atomic_write(&ignore, existing.as_bytes())?;
             let config_path = seeds_dir.join("config.yaml");
             if !config_path.exists() {
-                let raw_project = root
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or("seeds");
+                let raw_project = root.file_name().and_then(|v| v.to_str()).unwrap_or("seeds");
                 let project: String = raw_project
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -690,6 +776,8 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     closed_at: None,
                     assignee,
                     description,
+                    plan_id: None,
+                    plan_step_index: None,
                     close_reason: None,
                     discovered_from: from,
                     labels: labels.into_iter().collect(),
@@ -1138,14 +1226,15 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
             let db_path = seeds_dir.join("index.db");
             if fix {
                 fs::create_dir_all(&seeds_dir)?;
-                let _lock = FileLock::acquire(&lock_path, LockMode::Exclusive, Duration::from_secs(5))?;
+                let _lock =
+                    FileLock::acquire(&lock_path, LockMode::Exclusive, Duration::from_secs(5))?;
                 refresh(&root).await?;
             }
             let source = index::Source {
                 path: seeds_dir.join("index.db.source.jsonl"),
             };
-            let report = rhizome::doctor::doctor(&seeds_dir, &lock_path, &db_path, &[source], 1)
-                .await?;
+            let report =
+                rhizome::doctor::doctor(&seeds_dir, &lock_path, &db_path, &[source], 1).await?;
             let merge_strategy = check_merge_strategy(&root);
             Ok(serde_json::json!({
                 "storeRootExists": report.store_root_exists,
@@ -1191,7 +1280,10 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                     String::from_utf8_lossy(&staged_other.stderr).trim()
                 );
             }
-            if !String::from_utf8_lossy(&staged_other.stdout).trim().is_empty() {
+            if !String::from_utf8_lossy(&staged_other.stdout)
+                .trim()
+                .is_empty()
+            {
                 bail!("refusing to commit: unrelated staged files exist outside .seeds");
             }
             let add_out = std::process::Command::new("git")
@@ -1239,6 +1331,7 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
                 "totalTracks": tracks.len(),
             }))
         }
+        Command::Plan { command } => run_plan(&root, command).await,
         Command::Kanban { label, assignee } => {
             let issues = load_indexed(&root).await?;
             let filtered: Vec<&Issue> = issues
@@ -1334,6 +1427,219 @@ async fn run(cmd: Command) -> Result<serde_json::Value> {
     }
 }
 
+fn read_plans(root: &Path) -> Result<Vec<Plan>> {
+    let path = root.join(".seeds/plans.jsonl");
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let mut reader = jsonl::open_jsonl(&path)?;
+    let mut rows = Vec::new();
+    while let Some(p) = reader.read_next::<Plan>()? {
+        rows.push(p)
+    }
+    Ok(rows)
+}
+fn write_plans(root: &Path, plans: &[Plan]) -> Result<()> {
+    jsonl::atomic_write_jsonl(root.join(".seeds/plans.jsonl"), plans)?;
+    Ok(())
+}
+fn resolve_plan(plans: &[Plan], id: &str) -> Result<usize> {
+    plans
+        .iter()
+        .position(|p| p.id == id || p.seed == id)
+        .ok_or_else(|| anyhow::anyhow!("plan not found: {id}"))
+}
+fn plan_id(plans: &[Plan]) -> String {
+    let mut n = 0u32;
+    loop {
+        let id = format!("pl-{:06x}", getrandom::u32().unwrap_or(n));
+        if !plans.iter().any(|p| p.id == id) {
+            return id;
+        }
+        n += 1
+    }
+}
+async fn run_plan(root: &Path, command: PlanCommand) -> Result<serde_json::Value> {
+    let _lock = FileLock::acquire(
+        root.join(".seeds/lock"),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )?;
+    let mut issues = load(root)?;
+    let mut plans = read_plans(root)?;
+    let now = chrono_like_now();
+    let data = match command {
+        PlanCommand::Create {
+            seed_id,
+            name,
+            template,
+        } => {
+            let parent_title = ensure(&issues, &seed_id)?.title.clone();
+            if plans.iter().any(|p| p.seed == seed_id) {
+                bail!("plan already exists for seed {seed_id}")
+            }
+            let p = Plan {
+                id: plan_id(&plans),
+                seed: seed_id,
+                template,
+                name: name.or(Some(parent_title)),
+                status: "approved".into(),
+                revision: 1,
+                sections: serde_json::json!({"steps":[]}),
+                children: vec![],
+                adopted_children: vec![],
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            plans.push(p.clone());
+            serde_json::to_value(p)?
+        }
+        PlanCommand::Adopt {
+            plan_id,
+            seed_ids,
+            at,
+        } => {
+            let idx = resolve_plan(&plans, &plan_id)?;
+            let mut children = plans[idx].children.clone();
+            let pos = at.unwrap_or(children.len() + 1);
+            if pos == 0 || pos > children.len() + 1 {
+                bail!("adoption position out of range")
+            }
+            let mut adopted = plans[idx].adopted_children.clone();
+            for (offset, id) in seed_ids.iter().enumerate() {
+                let issue = ensure(&issues, id)?;
+                if issue.status == Status::Closed
+                    || id == &plans[idx].seed
+                    || issue.plan_id.is_some()
+                {
+                    bail!("seed cannot be adopted: {id}")
+                }
+                children.insert(pos - 1 + offset, id.clone());
+                adopted.push(id.clone());
+                let i = ensure_mut(&mut issues, id)?;
+                i.plan_id = Some(plans[idx].id.clone());
+                i.updated_at = now.clone();
+            }
+            plans[idx].children = children;
+            plans[idx].adopted_children = adopted;
+            plans[idx].revision += 1;
+            plans[idx].updated_at = now;
+            serde_json::to_value(&plans[idx])?
+        }
+        PlanCommand::Release { plan_id, seed_ids } => {
+            let idx = resolve_plan(&plans, &plan_id)?;
+            for id in &seed_ids {
+                if id == &plans[idx].seed || !plans[idx].children.contains(id) {
+                    bail!("seed is not a child of plan: {id}")
+                }
+                let i = ensure_mut(&mut issues, id)?;
+                i.plan_id = None;
+                i.plan_step_index = None;
+                i.updated_at = now.clone();
+            }
+            plans[idx].children.retain(|id| !seed_ids.contains(id));
+            plans[idx]
+                .adopted_children
+                .retain(|id| !seed_ids.contains(id));
+            plans[idx].revision += 1;
+            plans[idx].updated_at = now;
+            serde_json::to_value(&plans[idx])?
+        }
+        PlanCommand::Reorder { plan_id, seed_ids } => {
+            let idx = resolve_plan(&plans, &plan_id)?;
+            let mut a = plans[idx].children.clone();
+            let mut b = seed_ids.clone();
+            a.sort();
+            b.sort();
+            if a != b || seed_ids.iter().collect::<HashSet<_>>().len() != seed_ids.len() {
+                bail!("reorder must list every child exactly once")
+            }
+            plans[idx].children = seed_ids;
+            plans[idx].revision += 1;
+            plans[idx].updated_at = now;
+            serde_json::to_value(&plans[idx])?
+        }
+        PlanCommand::Show { id } => serde_json::to_value(&plans[resolve_plan(&plans, &id)?])?,
+        PlanCommand::List { seed, status } => serde_json::to_value(
+            plans
+                .iter()
+                .filter(|p| seed.as_ref().is_none_or(|s| &p.seed == s))
+                .filter(|p| status.as_ref().is_none_or(|s| &p.status == s))
+                .collect::<Vec<_>>(),
+        )?,
+        PlanCommand::Submit {
+            seed_id,
+            plan,
+            name,
+        } => {
+            let parent_title = ensure(&issues, &seed_id)?.title.clone();
+            let raw = fs::read_to_string(plan)?;
+            let input: serde_json::Value = serde_json::from_str(&raw)?;
+            let template = input["template"].as_str().unwrap_or("feature").to_owned();
+            let sections = input["sections"]
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("plan sections must be an object"))?;
+            let steps = sections
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("plan sections.steps must be an array"))?;
+            let id = plan_id(&plans);
+            let mut children = Vec::new();
+            for (n, step) in steps.iter().enumerate() {
+                let title = step["title"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("step title is required"))?
+                    .to_owned();
+                let child_id = format!("sd-{:06x}", getrandom::u32()?);
+                issues.push(Issue {
+                    id: child_id.clone(),
+                    title,
+                    status: Status::Open,
+                    priority: step["priority"].as_u64().unwrap_or(2) as u8,
+                    issue_type: step["type"].as_str().unwrap_or("task").into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    closed_at: None,
+                    assignee: None,
+                    description: None,
+                    plan_id: Some(id.clone()),
+                    plan_step_index: Some(n),
+                    close_reason: None,
+                    discovered_from: Some(seed_id.clone()),
+                    labels: BTreeSet::new(),
+                    dependencies: BTreeSet::new(),
+                    blocks: BTreeSet::new(),
+                    extra: BTreeMap::new(),
+                });
+                children.push(child_id)
+            }
+            let p = Plan {
+                id,
+                seed: seed_id.clone(),
+                template,
+                name: name
+                    .or_else(|| input["name"].as_str().map(str::to_owned))
+                    .or(Some(parent_title)),
+                status: "approved".into(),
+                revision: 1,
+                sections: serde_json::to_value(sections)?,
+                children,
+                adopted_children: vec![],
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            plans.push(p.clone());
+            serde_json::to_value(p)?
+        }
+    };
+    if !matches!(data, serde_json::Value::Array(_)) {
+        jsonl::atomic_write_jsonl(root.join(DATA), &issues)?;
+        write_plans(root, &plans)?;
+        refresh(root).await?;
+    }
+    Ok(data)
+}
+
 fn add_dependency(v: &mut Vec<Issue>, id: &str, blocked_by_id: &str) -> Result<()> {
     ensure(v, id)?;
     ensure(v, blocked_by_id)?;
@@ -1387,8 +1693,12 @@ fn compute_tracks(issues: &[Issue]) -> Vec<Track> {
     for issue in issues.iter().filter(|i| i.status != Status::Closed) {
         for dep in &issue.dependencies {
             if open_ids.contains(dep.as_str()) {
-                adj.entry(issue.id.as_str()).or_default().insert(dep.as_str());
-                adj.entry(dep.as_str()).or_default().insert(issue.id.as_str());
+                adj.entry(issue.id.as_str())
+                    .or_default()
+                    .insert(dep.as_str());
+                adj.entry(dep.as_str())
+                    .or_default()
+                    .insert(issue.id.as_str());
             }
         }
     }
@@ -2015,6 +2325,8 @@ mod tests {
             closed_at: None,
             assignee: None,
             description: None,
+            plan_id: None,
+            plan_step_index: None,
             close_reason: None,
             discovered_from: None,
             labels: BTreeSet::new(),
